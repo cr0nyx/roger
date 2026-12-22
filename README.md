@@ -4,6 +4,10 @@ Roger is an advanced tool for pivoting and tunneling traffic over web servers. T
 
 > This tool is limited to safety research and teaching, and the user assumes all legal and related responsibilities caused by the use of this tool! The author does not bear any legal and related responsibilities!
 
+## Version
+
+**1.1** — see the [changelog](CHANGELOG.md).
+
 ## Roger vs Neo-reGeorg vs suo5
 
 | Feature | Neo-reGeorg | suo5 | Roger |
@@ -11,7 +15,7 @@ Roger is an advanced tool for pivoting and tunneling traffic over web servers. T
 | HTTP-based tunneling | ✅ | ✅ | ✅ |
 | Client | Python | Golang | Golang |
 | Server templates | PHP,<br> Go,<br> JavaScript,<br> JSP,<br> JSPX,<br> ASPX,<br> ASHX | Java,<br> .NET,<br> PHP | PHP,<br> Go,<br> JavaScript,<br> JSP,<br> JSPX,<br> ASPX,<br> ASHX |
-| Multiple tunnel URLs | ✅ | ✅ via redirect/retry/load-balancing logic | ✅ |
+| Gateway / redirect backends | basic multiple URLs | ✅ via redirect/retry/load-balancing logic | one fixed gateway with mark-affine redirect backends |
 | Custom HTTP headers | ✅ | ✅ | ✅ |
 | Custom cookies | ✅ | partially, via raw headers / cookie jar | ✅ |
 | Upstream HTTP/SOCKS proxy | ✅ | ✅ | ✅ |
@@ -68,6 +72,7 @@ Useful generation options:
 ./roger-go generate -k password -o tunnels
 ./roger-go generate -k password --file 404.html
 ./roger-go generate -k password -T 'img=data:image/png;base64,ROGERBODY&save=ok'
+./roger-go generate -k password --tcp-idle-timeout 300 --max-server-sessions 256
 ```
 
 Upload one generated template to a compatible web/runtime environment, then connect the client to that URL.
@@ -87,8 +92,10 @@ Default listen address is `127.0.0.1:1080`.
 - Go client with SOCKS5, fixed local forwarding, remote forwarding, and TUN mode.
 - Server templates for PHP, Go, JavaScript, JSP, JSPX, ASPX, and ASHX.
 - Multiple transport modes: `auto`, `classic`, `half-duplex`, `full-duplex`, `h2`, and `h3`.
-- TCP half-close support with `SHUT_WR` forwarding.
-- CONNECT, BIND, and UDP tunnel commands.
+- TCP half-close support with ordered `SHUT_WR` and disconnect handling.
+- IPv4 and IPv6 CONNECT, BIND, and UDP tunnel commands.
+- One fixed gateway URL with session-affine redirect backends.
+- Configurable server session limits and idle expiration.
 - UDP fragmentation, reassembly, and idle timeout handling.
 - DATA compression with `optimal`, `dynamic`, and `smart` modes.
 - Runtime tuning for selected client-server protocol parameters.
@@ -109,7 +116,7 @@ But you can use them both: cli options override config values.
 The config has three sections:
 
 - `common`: values shared by generation and connection, such as `key`, `request_template`, `max_read_size`, and `udp_frag_size`.
-- `generate`: template generation only.
+- `generate`: template generation only, including server session limits and idle timeout.
 - `connect`: client connection only.
 
 ### Transport Modes
@@ -143,6 +150,18 @@ Example:
 ./roger-go -k password -u https://example.com/tunnel.go --mode h2
 ```
 
+### Gateway and Redirect Backends
+
+Roger accepts one fixed gateway URL with `-u/--url`. Use repeated `-r/--redirect-url` options for backend load balancing. Redirect selection is deterministic for each session, and redirect routing is available in classic mode. When redirects are configured, `--mode auto` selects classic mode.
+
+```bash
+./roger-go -k password \
+  -u https://gateway.example/tunnel.php \
+  -r https://one.example/tunnel.php \
+  -r https://two.example/tunnel.php \
+  --mode classic
+```
+
 ### TCP Half-Close
 
 TCP half-close is enabled with `--half-close`. In normal full-close behavior, Roger closes both directions when one side stops sending. In half-close mode, Roger forwards TCP write-side shutdowns as protocol-level `SHUT_WR` messages:
@@ -163,7 +182,22 @@ remote peer sends FIN/EOF
   -> local app can still finish sending if needed
 ```
 
-A TCP tunnel is fully closed only after both write directions have been closed or the session is explicitly disconnected.
+A TCP tunnel is fully closed only after both write directions have been closed or the session is explicitly disconnected. Streaming modes preserve shutdown ordering and use a bounded drain period before forcing a stalled connection closed.
+
+### Server Session Lifecycle
+
+Generated templates limit concurrent sessions and expire abandoned TCP/BIND sessions. The defaults are 256 sessions and a 300-second idle timeout; both can be changed when generating templates.
+
+### IPv6
+
+The client and generated templates support IPv6 CONNECT, BIND, UDP, listener, tunnel, and forwarding addresses. Use brackets when an IPv6 address includes a port or appears in a URL:
+
+```bash
+./roger-go -k password -l ::1 -u 'https://[2001:db8::10]/tunnel.php'
+./roger-go -k password -t '[2001:db8::20]:443' -u 'https://[2001:db8::10]/tunnel.go'
+```
+
+IPv6 availability still depends on the host, container network, web server, and operating system configuration.
 
 ### Compression
 

@@ -10,10 +10,12 @@ generate:
   httpcode: 200
   read_buff: 513
   udp_max_size: 256
+  tcp_idle_timeout: 300 # Abandoned TCP/BIND session timeout in seconds.
+  max_server_sessions: 256 # Concurrent server-side session cap.
 
 connect:
-  url:
-    - "http://127.0.0.1/tunnel.php"
+  # One fixed gateway URL. Use repeated redirect_url entries for backend load balancing.
+  url: "http://127.0.0.1/tunnel.php"
   redirect_url: []
   force_redirect: false
   target: null

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,7 +79,7 @@ func main() {
 
 	if cfg.mode == "auto" {
 		cfg.mode = cl.negotiateMode()
-		if cfg.proxy == "" {
+		if !cfg.effectiveProxy {
 			log.Printf("[MODE] Auto selected %s", cfg.mode)
 		}
 	}
@@ -94,19 +95,18 @@ func main() {
 		log.Printf("[REMOTE FWD] Server listening on %s:%d => local %s", cfg.listen, cfg.port, cfg.target)
 		for {
 			cl.acquireConnection()
-			err := func() error {
-				defer cl.releaseConnection()
-				return cl.handleRemoteForward()
-			}()
+			s, err := cl.prepareRemoteForward()
 			if err != nil {
+				cl.releaseConnection()
 				log.Printf("[REMOTE FWD] %v", err)
 				time.Sleep(cfg.readInterval)
 				continue
 			}
+			cl.startRemoteForwardBridge(s.bridge)
 		}
 	}
 
-	addr := fmt.Sprintf("%s:%d", cfg.listen, cfg.port)
+	addr := net.JoinHostPort(cfg.listen, strconv.Itoa(cfg.port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatal(err)
@@ -132,14 +132,6 @@ func main() {
 			cl.handleLocal(local)
 		}(conn)
 	}
-}
-
-func (c *client) acquireConnection() {
-	c.connectionSlots <- struct{}{}
-}
-
-func (c *client) releaseConnection() {
-	<-c.connectionSlots
 }
 
 func tlsNextProto(httpVersion string) map[string]func(string, *tls.Conn) http.RoundTripper {

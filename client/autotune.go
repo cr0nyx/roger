@@ -110,7 +110,7 @@ func (s *session) maybeAutoTune() {
 	update["CMD"] = []byte("UPDATE_SETTINGS")
 	update["MARK"] = []byte(s.mark)
 	s.logf(1, "[AUTO-TUNE] [%s] updating settings: %s", s.mark, logInfoSummary(update))
-	rinfo, err := s.client.request(update, 0)
+	rinfo, err := s.request(update, 0)
 	if err != nil || string(rinfo["STATUS"]) != "OK" {
 		if err != nil {
 			log.Printf("[AUTO-TUNE] [%s] UPDATE_SETTINGS error: %v", s.mark, err)

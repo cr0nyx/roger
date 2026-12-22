@@ -5,6 +5,7 @@
   const https = await import('node:https');
   const net = await import('node:net');
   const dgram = await import('node:dgram');
+  const dns = await import('node:dns');
   const os = await import('node:os');
   const zlib = await import('node:zlib');
 
@@ -35,11 +36,25 @@
   const MAX_STREAM_FRAME_SIZE = 2 * 1024 * 1024;
   const MAX_HTTP_BODY_SIZE = 3 * 1024 * 1024;
   const MAX_REDIRECT_BODY_SIZE = 4 * 1024 * 1024;
+  const MAX_READ_BUFFER_SIZE = 1024 * 1024;
+  const MAX_READ_SIZE = 1024 * 1024;
+  const MAX_UDP_FRAGMENT_SIZE = 65507;
+  const UDP_REASSEMBLY_TTL_MS = 30000;
+  const MAX_UDP_REASSEMBLY_SETS = 64;
+  const MAX_UDP_REASSEMBLY_FRAGMENTS = 4096;
+  const MIN_UDP_FRAGMENT_SIZE = Math.ceil(MAX_UDP_FRAGMENT_SIZE / MAX_UDP_REASSEMBLY_FRAGMENTS);
+  const TCP_IDLE_TIMEOUT_MS = TCP_IDLE_TIMEOUT * 1000;
+  const MAX_SERVER_SESSION_CAP = MAX_SERVER_SESSIONS;
+  const MAX_PENDING_SETUP_WAITERS = 32;
+  const TCP_WRITE_QUEUE_HIGH_WATER = 4 * 1024 * 1024;
+  const TCP_WRITE_QUEUE_LOW_WATER = 2 * 1024 * 1024;
+  const TCP_WRITE_QUEUE_HARD_LIMIT = 6 * 1024 * 1024;
 
   const en = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const de = "BASE64 CHARSLIST";
 
   const states = new Map();
+  const pendingSetups = new Map();
 
   function blv_decode(data) {
     const info = {};
@@ -204,8 +219,23 @@
     const output = blv_encode_compact(rinfo, state.settings.serverComp, state.settings.serverLimit);
     const base = output.toString('base64').replace(/=+$/g, '');
     const mapped = Buffer.from(strtr(base, en, de));
-    res.write(Buffer.from(mapped.length.toString(16).padStart(8, '0')));
-    res.write(mapped);
+    const headerOK = res.write(Buffer.from(mapped.length.toString(16).padStart(8, '0')));
+    const bodyOK = res.write(mapped);
+    const ok = headerOK && bodyOK;
+    if (!ok && state && !state.responsePaused) {
+      if (state.socket && state.kind !== 'udp' && typeof state.socket.pause === 'function') {
+        state.socket.pause();
+      }
+      state.responsePaused = true;
+      res.once('drain', () => {
+        state.responsePaused = false;
+        if (state.socket && state.kind !== 'udp' && typeof state.socket.resume === 'function' && state.run && (!state.readPaused || state.readbuf.length < state.settings.maxread)) {
+          state.readPaused = false;
+          state.socket.resume();
+        }
+      });
+    }
+    return ok;
   }
 
   function decodeStreamFrame(payload) {
@@ -330,6 +360,26 @@
     return Number.isFinite(value) && value > 0 ? value : fallback;
   }
 
+  function boundedIntSetting(info, key, fallback, maximum) {
+    const value = intSetting(info, key, fallback);
+    return value <= maximum ? value : fallback;
+  }
+
+  function udpFragmentSetting(info, key, fallback) {
+    const value = intSetting(info, key, fallback);
+    return value >= MIN_UDP_FRAGMENT_SIZE && value <= MAX_UDP_FRAGMENT_SIZE ? value : fallback;
+  }
+
+  function normalizeSettings(settings) {
+    if (settings.readbuf > settings.maxread) {
+      settings.readbuf = settings.maxread;
+    }
+    if (settings.udpfrag > UDPMAXSIZE) {
+      settings.udpfrag = UDPMAXSIZE;
+    }
+    return settings;
+  }
+
   function boolSetting(info, key, fallback) {
     if (!info[key]) {
       return fallback;
@@ -348,28 +398,28 @@
 
   function settingsFromInfo(info) {
     const defaults = defaultSettings();
-    return {
-      readbuf: intSetting(info, READBUFOPT, defaults.readbuf),
-      maxread: intSetting(info, MAXREADOPT, defaults.maxread),
-      udpfrag: intSetting(info, UDPFRAGOPT, defaults.udpfrag),
+    return normalizeSettings({
+      readbuf: boundedIntSetting(info, READBUFOPT, defaults.readbuf, MAX_READ_BUFFER_SIZE),
+      maxread: boundedIntSetting(info, MAXREADOPT, defaults.maxread, MAX_READ_SIZE),
+      udpfrag: udpFragmentSetting(info, UDPFRAGOPT, defaults.udpfrag),
       halfClose: boolSetting(info, HALFCLOSEOPT, defaults.halfClose),
       serverComp: compressionSetting(info, SERVERCOMPOPT, defaults.serverComp),
-      serverLimit: intSetting(info, SERVERLIMITOPT, defaults.serverLimit),
+      serverLimit: boundedIntSetting(info, SERVERLIMITOPT, defaults.serverLimit, MAX_RAW_DATA_SIZE),
       udpTimeout: intSetting(info, UDPTIMEOUTOPT, defaults.udpTimeout),
       mode: info[MODEOPT] && ['classic', 'half', 'full', 'h2'].includes(info[MODEOPT].toString()) ? info[MODEOPT].toString() : 'classic',
-    };
+    });
   }
 
   function updateSettingsFromInfo(current, info) {
     const updated = Object.assign({}, current);
     if (info[READBUFOPT]) {
-      updated.readbuf = intSetting(info, READBUFOPT, updated.readbuf);
+      updated.readbuf = boundedIntSetting(info, READBUFOPT, updated.readbuf, MAX_READ_BUFFER_SIZE);
     }
     if (info[MAXREADOPT]) {
-      updated.maxread = intSetting(info, MAXREADOPT, updated.maxread);
+      updated.maxread = boundedIntSetting(info, MAXREADOPT, updated.maxread, MAX_READ_SIZE);
     }
     if (info[UDPFRAGOPT]) {
-      updated.udpfrag = intSetting(info, UDPFRAGOPT, updated.udpfrag);
+      updated.udpfrag = udpFragmentSetting(info, UDPFRAGOPT, updated.udpfrag);
     }
     if (info[HALFCLOSEOPT]) {
       updated.halfClose = boolSetting(info, HALFCLOSEOPT, updated.halfClose);
@@ -378,7 +428,7 @@
       updated.serverComp = compressionSetting(info, SERVERCOMPOPT, updated.serverComp);
     }
     if (info[SERVERLIMITOPT]) {
-      updated.serverLimit = intSetting(info, SERVERLIMITOPT, updated.serverLimit);
+      updated.serverLimit = boundedIntSetting(info, SERVERLIMITOPT, updated.serverLimit, MAX_RAW_DATA_SIZE);
     }
     if (info[UDPTIMEOUTOPT]) {
       updated.udpTimeout = intSetting(info, UDPTIMEOUTOPT, updated.udpTimeout);
@@ -389,7 +439,7 @@
         updated.mode = mode;
       }
     }
-    return updated;
+    return normalizeSettings(updated);
   }
 
   function updateSessionSettings(mark, info) {
@@ -403,50 +453,174 @@
 
   function appendReadbuf(state, data) {
     state.readbuf = Buffer.concat([state.readbuf, data]);
-    if (state.readbuf.length > state.settings.maxread) {
-      state.readbuf = state.readbuf.slice(state.readbuf.length - state.settings.maxread);
+    if (state.socket && !state.readPaused && state.readbuf.length >= state.settings.maxread) {
+      state.socket.pause();
+      state.readPaused = true;
     }
   }
 
-  function enqueueTcpWrite(state, data) {
-    if (!state || !state.socket || !state.run || state.localWriteClosed) {
-      return Promise.resolve(false);
+  function drainReadbuf(state) {
+    const data = state.readbuf;
+    state.readbuf = Buffer.alloc(0);
+    if (state.socket && state.readPaused && state.run) {
+      state.socket.resume();
+      state.readPaused = false;
     }
-    state.writeChain = state.writeChain.then(() => new Promise(resolve => {
-      if (!state.socket || !state.run || state.localWriteClosed) {
-        resolve(false);
-        return;
-      }
-      state.socket.write(data, err => {
-        if (err) {
-          state.run = false;
-          resolve(false);
-          return;
-        }
-        resolve(true);
-      });
-    }));
-    return state.writeChain;
+    return data;
   }
 
-  function enqueueTcpShutdownWrite(state) {
-    if (!state || !state.socket || !state.run || state.localWriteClosed) {
-      return Promise.resolve(false);
+  function initializeTcpWriteState(state) {
+    state.writeQueue = [];
+    state.writeQueueBytes = 0;
+    state.writeActive = false;
+    state.writeShutdownQueued = false;
+    state.pausedUploadSources = new Set();
+  }
+
+  function updateTcpUploadBackpressure(state) {
+    if (!state || !state.pausedUploadSources) {
+      return;
     }
-    state.writeChain = state.writeChain.then(() => new Promise(resolve => {
-      if (!state.socket || !state.run || state.localWriteClosed) {
-        resolve(false);
-        return;
+    if (state.writeQueueBytes >= TCP_WRITE_QUEUE_HIGH_WATER) {
+      return;
+    }
+    if (state.writeQueueBytes > TCP_WRITE_QUEUE_LOW_WATER && state.run) {
+      return;
+    }
+    for (const source of state.pausedUploadSources) {
+      if (source && typeof source.resume === 'function' && !source.destroyed) {
+        source.resume();
       }
+    }
+    state.pausedUploadSources.clear();
+  }
+
+  function pauseTcpUploadSource(state, source) {
+    if (!source || typeof source.pause !== 'function' || !state.pausedUploadSources) {
+      return;
+    }
+    if (!state.pausedUploadSources.has(source)) {
+      state.pausedUploadSources.add(source);
+      source.pause();
+    }
+  }
+
+  function failTcpWriteQueue(state) {
+    if (!state || !state.writeQueue) {
+      return;
+    }
+    const queued = state.writeQueue.splice(0);
+    state.writeQueueBytes = 0;
+    state.writeActive = false;
+    for (const item of queued) {
+      if (!item.settled) {
+        item.settled = true;
+        item.resolve(false);
+      }
+    }
+    updateTcpUploadBackpressure(state);
+  }
+
+  function processTcpWriteQueue(state) {
+    if (!state || state.writeActive || !state.writeQueue || state.writeQueue.length === 0) {
+      return;
+    }
+    const item = state.writeQueue[0];
+    if (!state.socket || !state.run) {
+      failTcpWriteQueue(state);
+      return;
+    }
+    state.writeActive = true;
+    let completed = false;
+    const complete = ok => {
+      if (completed || item.settled) return;
+      completed = true;
+      item.settled = true;
+      if (state.writeQueue[0] === item) {
+        state.writeQueue.shift();
+      }
+      state.writeQueueBytes = Math.max(0, state.writeQueueBytes - item.bytes);
+      state.writeActive = false;
+      item.resolve(ok);
+      updateTcpUploadBackpressure(state);
+      if (ok) {
+        processTcpWriteQueue(state);
+      } else {
+        state.run = false;
+        failTcpWriteQueue(state);
+      }
+    };
+    if (item.type === 'close') {
+      complete(true);
+      closeState(item.mark, state);
+      return;
+    }
+    if (item.type === 'shutdown') {
       state.localWriteClosed = true;
-      state.socket.end(() => resolve(true));
-    }));
-    return state.writeChain;
+      state.socket.end(() => complete(true));
+      return;
+    }
+    state.socket.write(item.data, err => complete(!err));
+  }
+
+  function enqueueTcpWrite(state, data, source = null) {
+    if (!state || !state.socket || !state.run || state.localWriteClosed || state.writeShutdownQueued) {
+      return Promise.resolve(false);
+    }
+    if (!Buffer.isBuffer(data)) {
+      data = Buffer.from(data || '');
+    }
+    if (data.length === 0) {
+      return Promise.resolve(true);
+    }
+    if (state.writeQueueBytes + data.length > TCP_WRITE_QUEUE_HARD_LIMIT) {
+      state.run = false;
+      try { state.socket.destroy(new Error('TCP write queue limit exceeded')); } catch (_) {}
+      failTcpWriteQueue(state);
+      return Promise.resolve(false);
+    }
+    const result = new Promise(resolve => {
+      state.writeQueue.push({ type: 'data', data, bytes: data.length, settled: false, resolve });
+    });
+    state.writeQueueBytes += data.length;
+    if (state.writeQueueBytes >= TCP_WRITE_QUEUE_HIGH_WATER) {
+      pauseTcpUploadSource(state, source);
+    }
+    processTcpWriteQueue(state);
+    return result;
+  }
+
+  function enqueueTcpShutdownWrite(state, source = null) {
+    if (!state || !state.socket || !state.run || state.localWriteClosed || state.writeShutdownQueued) {
+      return Promise.resolve(false);
+    }
+    state.writeShutdownQueued = true;
+    const result = new Promise(resolve => {
+      state.writeQueue.push({ type: 'shutdown', data: null, bytes: 0, settled: false, resolve });
+    });
+    if (state.writeQueueBytes >= TCP_WRITE_QUEUE_HIGH_WATER) {
+      pauseTcpUploadSource(state, source);
+    }
+    processTcpWriteQueue(state);
+    return result;
+  }
+
+  function enqueueTcpClose(mark, state) {
+    if (!state || !state.writeQueue || !state.run) {
+      closeState(mark, state);
+      return Promise.resolve(true);
+    }
+    state.writeShutdownQueued = true;
+    const result = new Promise(resolve => {
+      state.writeQueue.push({ type: 'close', mark, data: null, bytes: 0, settled: false, resolve });
+    });
+    processTcpWriteQueue(state);
+    return result;
   }
 
   function udpFragmentPayload(data, udpfrag) {
-    if (udpfrag <= 0) {
-      return [];
+    if (udpfrag < MIN_UDP_FRAGMENT_SIZE) {
+      udpfrag = MIN_UDP_FRAGMENT_SIZE;
     }
     if (data.length <= udpfrag) {
       return [{ meta: null, data }];
@@ -468,6 +642,12 @@
   }
 
   function udpReassembleFragment(state, data, meta) {
+    const now = Date.now();
+    for (const [id, entry] of state.udpIn.entries()) {
+      if (now - entry.created > UDP_REASSEMBLY_TTL_MS) {
+        state.udpIn.delete(id);
+      }
+    }
     if (!meta || meta.length === 0) {
       return { complete: true, data };
     }
@@ -478,15 +658,30 @@
     const index = meta.readUInt16BE(4);
     const count = meta.readUInt16BE(6);
     const total = meta.readUInt32BE(8);
-    if (count < 1 || index >= count || total > UDPMAXSIZE) {
+    if (count < 1 || count > MAX_UDP_REASSEMBLY_FRAGMENTS || index >= count || total > UDPMAXSIZE || data.length > total || data.length > UDPMAXSIZE) {
+      return { complete: false };
+    }
+    if (count > 1 && data.length === 0) {
       return { complete: false };
     }
     let entry = state.udpIn.get(id);
     if (!entry) {
-      entry = { count, total, chunks: new Map() };
+      if (state.udpIn.size >= MAX_UDP_REASSEMBLY_SETS) {
+        return { complete: false };
+      }
+      entry = { count, total, size: 0, created: now, chunks: new Map() };
       state.udpIn.set(id, entry);
     }
     if (entry.count !== count || entry.total !== total) {
+      state.udpIn.delete(id);
+      return { complete: false };
+    }
+    const old = entry.chunks.get(index);
+    if (old) {
+      entry.size -= old.length;
+    }
+    entry.size += data.length;
+    if (entry.size > total || entry.size > UDPMAXSIZE) {
       state.udpIn.delete(id);
       return { complete: false };
     }
@@ -532,11 +727,136 @@
     return state.readbuf.length > 0;
   }
 
+  function touchState(state) {
+    if (state) {
+      state.lastActivity = Date.now();
+    }
+  }
+
+  function setupFingerprint(command, address, settings) {
+    return JSON.stringify([command, address, settings.readbuf, settings.maxread,
+      settings.udpfrag, settings.halfClose, settings.serverComp,
+      settings.serverLimit, settings.udpTimeout, settings.mode]);
+  }
+
+  function sendSetupResponse(res, response) {
+    if (!res || res.destroyed || res.writableEnded) {
+      return;
+    }
+    sendRoger(res, Object.assign({}, response));
+  }
+
+  function removeSetupWaiter(pending, waiter) {
+    if (!pending || !waiter || !pending.waiters.delete(waiter)) {
+      return;
+    }
+    waiter.req.removeListener('aborted', waiter.remove);
+    waiter.res.removeListener('close', waiter.remove);
+  }
+
+  function addSetupWaiter(pending, req, res) {
+    if (pending.waiters.size >= MAX_PENDING_SETUP_WAITERS) {
+      sendSetupResponse(res, { [STATUS]: 'FAIL', [ERROR]: 'Too many pending setup replays' });
+      return false;
+    }
+    const waiter = { req, res, remove: null };
+    waiter.remove = () => removeSetupWaiter(pending, waiter);
+    req.once('aborted', waiter.remove);
+    res.once('close', waiter.remove);
+    pending.waiters.add(waiter);
+    return true;
+  }
+
+  function beginSetup(mark, key, req, res) {
+    const now = Date.now();
+    for (const [existingMark, existingState] of states.entries()) {
+      if (existingState.kind !== 'udp' && now - existingState.lastActivity > TCP_IDLE_TIMEOUT_MS) {
+        closeState(existingMark, existingState);
+      }
+    }
+    const existing = states.get(mark);
+    if (existing) {
+      if (existing.setupKey !== key) {
+        sendSetupResponse(res, { [STATUS]: 'FAIL', [ERROR]: 'Session mark already in use' });
+      } else {
+        touchState(existing);
+        sendSetupResponse(res, existing.setupResponse || { [STATUS]: 'OK' });
+      }
+      return null;
+    }
+    const pending = pendingSetups.get(mark);
+    if (pending) {
+      if (pending.key !== key) {
+        sendSetupResponse(res, { [STATUS]: 'FAIL', [ERROR]: 'Session mark already in use' });
+      } else {
+        addSetupWaiter(pending, req, res);
+      }
+      return null;
+    }
+    if (states.size + pendingSetups.size >= MAX_SERVER_SESSION_CAP) {
+      sendSetupResponse(res, { [STATUS]: 'FAIL', [ERROR]: 'Server session limit reached' });
+      return null;
+    }
+    const created = { key, waiters: new Set(), timer: null, cancel: null };
+    addSetupWaiter(created, req, res);
+    created.timer = setTimeout(() => {
+      cancelSetup(mark, created, { [STATUS]: 'FAIL', [ERROR]: 'Session setup timed out' });
+    }, Math.max(3000, Math.min(30000, TCP_IDLE_TIMEOUT_MS)));
+    if (typeof created.timer.unref === 'function') created.timer.unref();
+    pendingSetups.set(mark, created);
+    return created;
+  }
+
+  function setSetupCancellation(mark, pending, cancel) {
+    if (pendingSetups.get(mark) !== pending) {
+      cancel();
+      return false;
+    }
+    pending.cancel = cancel;
+    return true;
+  }
+
+  function finishSetup(mark, pending, state, response) {
+    if (pendingSetups.get(mark) !== pending) {
+      if (state) {
+        closeState(mark, state);
+      }
+      return false;
+    }
+    pendingSetups.delete(mark);
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.cancel = null;
+    if (state) {
+      state.setupKey = pending.key;
+      state.setupResponse = Object.assign({}, response);
+      touchState(state);
+      states.set(mark, state);
+    }
+    for (const waiter of Array.from(pending.waiters)) {
+      removeSetupWaiter(pending, waiter);
+      sendSetupResponse(waiter.res, response);
+    }
+    return true;
+  }
+
+  function cancelSetup(mark, pending, response) {
+    if (pendingSetups.get(mark) !== pending) {
+      return false;
+    }
+    const cancel = pending.cancel;
+    pending.cancel = null;
+    if (cancel) {
+      try { cancel(); } catch (_) {}
+    }
+    return finishSetup(mark, pending, null, response);
+  }
+
   function closeState(mark, state) {
     if (!state) {
       return;
     }
     state.run = false;
+    failTcpWriteQueue(state);
     if (state.udpTimer) {
       clearInterval(state.udpTimer);
       state.udpTimer = null;
@@ -553,11 +873,35 @@
         }
       } catch (_) {}
     }
-    states.delete(mark);
+    if (states.get(mark) === state) {
+      states.delete(mark);
+    }
+  }
+
+  const tcpCleanupTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [mark, state] of states.entries()) {
+      if (state.kind !== 'udp' && now - state.lastActivity > TCP_IDLE_TIMEOUT_MS) {
+        closeState(mark, state);
+      }
+    }
+  }, Math.max(1000, Math.min(60000, Math.floor(TCP_IDLE_TIMEOUT_MS / 2))));
+  if (typeof tcpCleanupTimer.unref === 'function') {
+    tcpCleanupTimer.unref();
   }
 
   function touchUdpState(state) {
     state.lastActivity = Date.now();
+  }
+
+  function resolveUdpBind(address, callback) {
+    const zoneIndex = address.indexOf('%');
+    const literalFamily = net.isIP(zoneIndex >= 0 ? address.slice(0, zoneIndex) : address);
+    if (literalFamily) {
+      callback(null, address, literalFamily);
+      return;
+    }
+    dns.lookup(address, (err, resolved, family) => callback(err, resolved, family));
   }
 
   function armUdpTimeout(mark, state) {
@@ -586,19 +930,24 @@
       server: null,
       client: client || '',
       udpPeer: null,
-      writeChain: Promise.resolve(),
       localWriteClosed: false,
       remoteWriteClosed: false,
       remoteWriteNotified: false,
+      readPaused: false,
       settings: sessionSettings,
+      lastActivity: Date.now(),
+      setupKey: '',
+      setupResponse: null,
     };
-    states.set(mark, state);
+    initializeTcpWriteState(state);
     socket.on('data', data => {
       if (state.run) {
+        touchState(state);
         appendReadbuf(state, data);
       }
     });
     socket.on('end', () => {
+      touchState(state);
       if (state.settings.halfClose) {
         state.remoteWriteClosed = true;
       } else {
@@ -606,16 +955,20 @@
       }
     });
     socket.on('close', () => {
+      touchState(state);
       state.run = false;
+      failTcpWriteQueue(state);
     });
     socket.on('error', err => {
       console.error('tcp error:', err);
       state.run = false;
+      failTcpWriteQueue(state);
     });
     return state;
   }
 
-  function applyUplinkFrame(mark, state, info) {
+  function applyUplinkFrame(mark, state, info, source = null) {
+    touchState(state);
     const cmd = info[CMD] ? info[CMD].toString() : '';
     if (cmd === 'HEARTBEAT') {
       return;
@@ -627,12 +980,16 @@
       return;
     }
     if (cmd === 'DISCONNECT') {
-      closeState(mark, state);
+      if (state && state.kind === 'tcp') {
+        enqueueTcpClose(mark, state);
+      } else {
+        closeState(mark, state);
+      }
       return;
     }
     if (cmd === 'SHUT_WR') {
-      if (state && state.kind === 'tcp' && state.settings.halfClose && state.socket) {
-        enqueueTcpShutdownWrite(state);
+      if (state && state.kind === 'tcp' && state.socket) {
+        enqueueTcpShutdownWrite(state, source);
       }
       return;
     }
@@ -652,7 +1009,7 @@
         state.socket.send(packet.data, port, target);
       }
     } else if (state.socket) {
-      enqueueTcpWrite(state, rawPostData);
+      enqueueTcpWrite(state, rawPostData, source);
     }
   }
 
@@ -690,18 +1047,29 @@
       }
       streamReady = true;
       res.writeHead(200);
+      if (typeof res.flushHeaders === 'function') {
+        res.flushHeaders();
+      }
       timer = setInterval(() => {
         if (closed) {
           return;
         }
         const current = states.get(mark);
-        if (!current || (!current.run && !hasBufferedData(current) && !current.remoteWriteClosed)) {
-          if (current) {
-            closeState(mark, current);
-          }
+        if (current !== state) {
           gracefulClose = true;
           closeStream();
           res.end();
+          return;
+        }
+        touchState(state);
+        if (!state.run && !hasBufferedData(state) && !state.remoteWriteClosed) {
+          closeState(mark, state);
+          gracefulClose = true;
+          closeStream();
+          res.end();
+          return;
+        }
+        if (state.responsePaused) {
           return;
         }
         if (current.kind === 'udp') {
@@ -724,8 +1092,7 @@
             const frame = {};
             frame[STATUS] = 'OK';
             frame[CMD] = 'DATA';
-            frame[DATA] = current.readbuf;
-            current.readbuf = Buffer.alloc(0);
+            frame[DATA] = drainReadbuf(current);
             writeStreamFrame(res, current, frame);
             return;
           }
@@ -758,13 +1125,21 @@
           res.end();
           return;
         }
-        if (streamBuffer.length < 8 + frameLen) {
-          return;
-        }
-        const payload = streamBuffer.slice(8, 8 + frameLen);
-        streamBuffer = streamBuffer.slice(8 + frameLen);
-        const info = decodeStreamFrame(payload);
-        const cmd = info[CMD] ? info[CMD].toString() : '';
+	        if (streamBuffer.length < 8 + frameLen) {
+	          return;
+	        }
+	        const payload = streamBuffer.slice(8, 8 + frameLen);
+	        streamBuffer = streamBuffer.slice(8 + frameLen);
+	        let info;
+	        try {
+	          info = decodeStreamFrame(payload);
+	        } catch (err) {
+	          console.error('stream frame decode error:', err);
+	          closeStream();
+	          res.end();
+	          return;
+	        }
+	        const cmd = info[CMD] ? info[CMD].toString() : '';
         if (!streamReady) {
           if (info[REDIRECTURL]) {
             state = { settings: defaultSettings() };
@@ -802,7 +1177,7 @@
           }
           startOutput();
         } else {
-          applyUplinkFrame(mark, state, info);
+          applyUplinkFrame(mark, state, info, req);
         }
       }
     };
@@ -854,6 +1229,10 @@
         return;
       }
 
+      if (!['CONNECT', 'BIND', 'UDP'].includes(cmd)) {
+        touchState(states.get(mark));
+      }
+
       switch (cmd) {
         case 'CAPS': {
           rinfo[STATUS] = 'OK';
@@ -891,22 +1270,29 @@
             sendRoger(res, rinfo);
             return;
           }
+          const key = setupFingerprint('CONNECT', JSON.stringify([target, port]), sessionSettings);
+          const pending = beginSetup(mark, key, req, res);
+          if (!pending) {
+            break;
+          }
 
           const socket = net.createConnection({ port, host: target, allowHalfOpen: sessionSettings.halfClose });
-          let responded = false;
+          let finished = false;
+          setSetupCancellation(mark, pending, () => {
+            finished = true;
+            socket.destroy();
+          });
           socket.once('connect', () => {
-            makeTcpState(mark, socket, '', sessionSettings);
-            responded = true;
-            rinfo[STATUS] = 'OK';
-            sendRoger(res, rinfo);
+            if (finished) return;
+            finished = true;
+            const state = makeTcpState(mark, socket, '', sessionSettings);
+            finishSetup(mark, pending, state, { [STATUS]: 'OK' });
           });
           socket.once('error', err => {
             console.error('connect error:', err);
-            if (!responded) {
-              responded = true;
-              rinfo[STATUS] = 'FAIL';
-              rinfo[ERROR] = 'Failed connecting to target';
-              sendRoger(res, rinfo);
+            if (!finished) {
+              finished = true;
+              finishSetup(mark, pending, null, { [STATUS]: 'FAIL', [ERROR]: 'Failed connecting to target' });
             }
           });
           break;
@@ -924,6 +1310,11 @@
             return;
           }
 
+          const key = setupFingerprint('BIND', JSON.stringify([address, port]), sessionSettings);
+          const pending = beginSetup(mark, key, req, res);
+          if (!pending) {
+            break;
+          }
           const server = net.createServer({ allowHalfOpen: sessionSettings.halfClose });
           const state = {
             kind: 'bind',
@@ -935,25 +1326,37 @@
             server,
             client: '',
             udpPeer: null,
-            writeChain: Promise.resolve(),
             localWriteClosed: false,
             remoteWriteClosed: false,
+            remoteWriteNotified: false,
+            readPaused: false,
             settings: sessionSettings,
+            lastActivity: Date.now(),
+            setupKey: key,
+            setupResponse: null,
           };
-          states.set(mark, state);
+          initializeTcpWriteState(state);
           let responded = false;
+          setSetupCancellation(mark, pending, () => {
+            responded = true;
+            state.run = false;
+            try { server.close(); } catch (_) {}
+          });
 
           server.once('connection', socket => {
+            touchState(state);
             state.kind = 'tcp';
             state.socket = socket;
             state.client = `${socket.remoteAddress}:${socket.remotePort}`;
             server.close();
             socket.on('data', data => {
               if (state.run) {
+                touchState(state);
                 appendReadbuf(state, data);
               }
             });
             socket.on('end', () => {
+              touchState(state);
               if (state.settings.halfClose) {
                 state.remoteWriteClosed = true;
               } else {
@@ -961,11 +1364,14 @@
               }
             });
             socket.on('close', () => {
+              touchState(state);
               state.run = false;
+              failTcpWriteQueue(state);
             });
             socket.on('error', err => {
               console.error('bind client error:', err);
               state.run = false;
+              failTcpWriteQueue(state);
             });
           });
 
@@ -974,20 +1380,18 @@
             state.run = false;
             if (!responded) {
               responded = true;
-              states.delete(mark);
-              rinfo[STATUS] = 'FAIL';
-              rinfo[ERROR] = err.message;
-              sendRoger(res, rinfo);
+              finishSetup(mark, pending, null, { [STATUS]: 'FAIL', [ERROR]: err.message });
             }
           });
 
           server.listen(port, address, () => {
             const addr = server.address();
             responded = true;
-            rinfo[STATUS] = 'OK';
-            rinfo[IP] = addr.address;
-            rinfo[PORT] = String(addr.port);
-            sendRoger(res, rinfo);
+            finishSetup(mark, pending, state, {
+              [STATUS]: 'OK',
+              [IP]: addr.address,
+              [PORT]: String(addr.port),
+            });
           });
           break;
         }
@@ -1004,51 +1408,80 @@
             return;
           }
 
-          const socket = dgram.createSocket('udp4');
-          const state = {
-            kind: 'udp',
-            run: true,
-            readbuf: Buffer.alloc(0),
-            udpQueue: [],
-            udpIn: new Map(),
-            socket,
-            server: null,
-            client: '',
-            udpPeer: null,
-            remoteWriteClosed: false,
-            settings: sessionSettings,
-            lastActivity: Date.now(),
-            udpTimer: null,
-          };
-          states.set(mark, state);
-          armUdpTimeout(mark, state);
+          const key = setupFingerprint('UDP', JSON.stringify([address, port]), sessionSettings);
+          const pending = beginSetup(mark, key, req, res);
+          if (!pending) {
+            break;
+          }
+          let socket = null;
+          let state = null;
           let responded = false;
-
-          socket.on('message', (data, peer) => {
-            if (state.run) {
-              touchUdpState(state);
-              appendUdpPacket(state, data, peer);
-            }
-          });
-          socket.once('error', err => {
-            console.error('udp error:', err);
-            state.run = false;
-            try { socket.close(); } catch (_) {}
-            if (!responded) {
-              responded = true;
-              states.delete(mark);
-              rinfo[STATUS] = 'FAIL';
-              rinfo[ERROR] = err.message;
-              sendRoger(res, rinfo);
-            }
-          });
-          socket.bind(port, address, () => {
-            const addr = socket.address();
+          let cancelled = false;
+          setSetupCancellation(mark, pending, () => {
+            cancelled = true;
             responded = true;
-            rinfo[STATUS] = 'OK';
-            rinfo[IP] = addr.address;
-            rinfo[PORT] = String(addr.port);
-            sendRoger(res, rinfo);
+            if (state) state.run = false;
+            if (socket) {
+              try { socket.close(); } catch (_) {}
+            }
+          });
+          resolveUdpBind(address, (resolveErr, resolvedAddress, family) => {
+            if (cancelled || pendingSetups.get(mark) !== pending) {
+              return;
+            }
+            if (resolveErr) {
+              finishSetup(mark, pending, null, { [STATUS]: 'FAIL', [ERROR]: resolveErr.message });
+              return;
+            }
+            socket = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
+            state = {
+              kind: 'udp',
+              run: true,
+              readbuf: Buffer.alloc(0),
+              udpQueue: [],
+              udpIn: new Map(),
+              socket,
+              server: null,
+              client: '',
+              udpPeer: null,
+              remoteWriteClosed: false,
+              settings: sessionSettings,
+              lastActivity: Date.now(),
+              udpTimer: null,
+              setupKey: key,
+              setupResponse: null,
+            };
+
+            socket.on('message', (data, peer) => {
+              if (state.run) {
+                touchUdpState(state);
+                appendUdpPacket(state, data, peer);
+              }
+            });
+            socket.once('error', err => {
+              console.error('udp error:', err);
+              state.run = false;
+              try { socket.close(); } catch (_) {}
+              if (!responded) {
+                responded = true;
+                finishSetup(mark, pending, null, { [STATUS]: 'FAIL', [ERROR]: err.message });
+              }
+            });
+            socket.bind(port, resolvedAddress, () => {
+              if (cancelled) {
+                try { socket.close(); } catch (_) {}
+                return;
+              }
+              const addr = socket.address();
+              responded = true;
+              if (finishSetup(mark, pending, state, {
+                [STATUS]: 'OK',
+                [IP]: addr.address,
+                [PORT]: String(addr.port),
+              })) {
+                armUdpTimeout(mark, state);
+              }
+            });
           });
           break;
         }
@@ -1085,8 +1518,7 @@
                 rinfo[PORT] = String(packet.peer.port);
               }
             } else {
-              rinfo[DATA] = state.readbuf;
-              state.readbuf = Buffer.alloc(0);
+              rinfo[DATA] = drainReadbuf(state);
               if (state.settings.halfClose && state.remoteWriteClosed) {
                 rinfo[CMD] = 'SHUT_WR';
               }
@@ -1126,13 +1558,22 @@
               return;
             }
             const current = states.get(mark);
-            if (!current || (!current.run && !hasBufferedData(current) && !current.remoteWriteClosed)) {
+            if (current !== state) {
               clearInterval(timer);
               res.end();
               return;
             }
-            if (current.kind === 'udp') {
-              const packet = current.udpQueue.shift();
+            touchState(state);
+            if (!state.run && !hasBufferedData(state) && !state.remoteWriteClosed) {
+              clearInterval(timer);
+              res.end();
+              return;
+            }
+            if (state.responsePaused) {
+              return;
+            }
+            if (state.kind === 'udp') {
+              const packet = state.udpQueue.shift();
               if (packet) {
                 const frame = {};
                 frame[STATUS] = 'OK';
@@ -1151,8 +1592,7 @@
                 const frame = {};
                 frame[STATUS] = 'OK';
                 frame[CMD] = 'DATA';
-                frame[DATA] = current.readbuf;
-                current.readbuf = Buffer.alloc(0);
+                frame[DATA] = drainReadbuf(current);
                 writeStreamFrame(res, current, frame);
                 return;
               }
@@ -1242,6 +1682,10 @@
         }
 
         case 'DISCONNECT': {
+          const pending = pendingSetups.get(mark);
+          if (pending) {
+            cancelSetup(mark, pending, { [STATUS]: 'FAIL', [ERROR]: 'Session setup cancelled' });
+          }
           closeState(mark, states.get(mark));
           rinfo[STATUS] = 'OK';
           sendRoger(res, rinfo);
@@ -1250,12 +1694,6 @@
 
         case 'SHUT_WR': {
           const state = states.get(mark);
-          if (!state || !state.settings.halfClose) {
-            rinfo[STATUS] = 'FAIL';
-            rinfo[ERROR] = 'Half-close mode is disabled';
-            sendRoger(res, rinfo);
-            return;
-          }
           if (!state || !state.run || state.kind !== 'tcp' || !state.socket) {
             rinfo[STATUS] = 'FAIL';
             rinfo[ERROR] = 'Session is closed';
@@ -1367,6 +1805,32 @@
   }
 
   globalThis.__rogerHandleProtocolRequest = handleProtocolRequest;
+  if (process.env.ROGER_TEST_HOOKS === '1') {
+    globalThis.__rogerSetupTestHooks = {
+      beginSetup,
+      finishSetup,
+      cancelSetup,
+      setSetupCancellation,
+      pendingSetups,
+      states,
+      maxWaiters: MAX_PENDING_SETUP_WAITERS,
+      initializeTcpWriteState,
+      enqueueTcpWrite,
+      enqueueTcpShutdownWrite,
+      failTcpWriteQueue,
+      tcpWriteQueueHighWater: TCP_WRITE_QUEUE_HIGH_WATER,
+      tcpWriteQueueLowWater: TCP_WRITE_QUEUE_LOW_WATER,
+      tcpWriteQueueHardLimit: TCP_WRITE_QUEUE_HARD_LIMIT,
+      settingsFromInfo,
+      udpFragmentPayload,
+      maxReadBufferSize: MAX_READ_BUFFER_SIZE,
+      maxReadSize: MAX_READ_SIZE,
+      maxUdpFragmentSize: MAX_UDP_FRAGMENT_SIZE,
+      minUdpFragmentSize: MIN_UDP_FRAGMENT_SIZE,
+      maxUdpReassemblyFragments: MAX_UDP_REASSEMBLY_FRAGMENTS,
+      udpReassembleFragment,
+    };
+  }
 
   function installServerHook(serverPrototype) {
     const originalEmit = serverPrototype.emit;

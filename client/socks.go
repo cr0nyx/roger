@@ -18,6 +18,7 @@ func (s *session) handleSocks5() error {
 	_ = s.local.SetDeadline(time.Now().Add(socksHandshakeTimeout))
 	defer s.local.SetDeadline(time.Time{})
 	br := bufio.NewReader(s.local)
+	s.localReader = br
 	ver, err := br.ReadByte()
 	if err != nil {
 		return err
@@ -82,10 +83,15 @@ func (s *session) handleSocks5() error {
 		_ = s.socksReply(socksRefused, net.IPv4(127, 0, 0, 1), port)
 		return errors.New("host is blacklisted")
 	}
-	if s.client.cfg.localDNS {
-		if ips, err := net.LookupIP(host); err == nil && len(ips) > 0 {
-			host = ips[0].String()
-		}
+	resolvedHost, err := s.client.resolveTargetHost(host)
+	if err != nil {
+		_ = s.socksReply(socksRefused, net.IPv4(127, 0, 0, 1), port)
+		return err
+	}
+	host = resolvedHost
+	if isBlacklisted(host, s.client.cfg.blacklist) {
+		_ = s.socksReply(socksRefused, net.IPv4(127, 0, 0, 1), port)
+		return errors.New("resolved host is blacklisted")
 	}
 	s.logf(1, "[SOCKS5] CMD=%d target=%s:%d", cmd, host, port)
 
@@ -96,7 +102,11 @@ func (s *session) handleSocks5() error {
 			_ = s.socksReply(socksRefused, net.IPv4(127, 0, 0, 1), port)
 			return err
 		}
-		return s.socksReply(socksOK, parseIPv4(host, net.IPv4(127, 0, 0, 1)), port)
+		if err := s.socksReply(socksOK, parseIP(host, net.IPv4(127, 0, 0, 1)), port); err != nil {
+			s.closeNoLocal()
+			return err
+		}
+		return nil
 	case 2:
 		s.cmd, s.target, s.port = "BIND", host, port
 		ip, bindPort, err := s.setupBind()
@@ -104,16 +114,22 @@ func (s *session) handleSocks5() error {
 			_ = s.socksReply(socksRefused, net.IPv4(0, 0, 0, 0), port)
 			return err
 		}
-		if err := s.socksReply(socksOK, parseIPv4(ip, net.IPv4(0, 0, 0, 0)), bindPort); err != nil {
+		if err := s.socksReply(socksOK, parseIP(ip, net.IPv4(0, 0, 0, 0)), bindPort); err != nil {
+			s.closeNoLocal()
 			return err
 		}
+		_ = s.local.SetDeadline(time.Time{})
 		peerIP, peerPort, err := s.waitBindPeer(br)
 		if err != nil {
 			_ = s.socksReply(socksRefused, net.IPv4(0, 0, 0, 0), port)
 			return err
 		}
 		s.target, s.port = peerIP, peerPort
-		return s.socksReply(socksOK, parseIPv4(peerIP, net.IPv4(0, 0, 0, 0)), peerPort)
+		if err := s.socksReply(socksOK, parseIP(peerIP, net.IPv4(0, 0, 0, 0)), peerPort); err != nil {
+			s.closeNoLocal()
+			return err
+		}
+		return nil
 	case 3:
 		s.cmd, s.target, s.port = "UDP", host, port
 		if err := s.setupUDP(); err != nil {
@@ -121,7 +137,8 @@ func (s *session) handleSocks5() error {
 			return err
 		}
 		addr := s.udpConn.LocalAddr().(*net.UDPAddr)
-		if err := s.socksReply(socksOK, addr.IP.To4(), addr.Port); err != nil {
+		if err := s.socksReply(socksOK, addr.IP, addr.Port); err != nil {
+			s.closeNoLocal()
 			return err
 		}
 		go s.watchUDPControl()
@@ -199,14 +216,24 @@ func readSocksAddr(r *bufio.Reader, atyp byte) (string, error) {
 }
 
 func (s *session) socksReply(status byte, ip net.IP, port int) error {
-	if ip4 := ip.To4(); ip4 != nil {
-		msg := []byte{socksVersion, status, 0, 1}
-		msg = append(msg, ip4...)
-		p := make([]byte, 2)
-		binary.BigEndian.PutUint16(p, uint16(port))
-		msg = append(msg, p...)
-		_, err := s.local.Write(msg)
-		return err
+	if port < 0 || port > 65535 {
+		return errors.New("SOCKS5 reply port is out of range")
 	}
-	return errors.New("only IPv4 replies are implemented")
+
+	var msg []byte
+	if ip4 := ip.To4(); ip4 != nil {
+		msg = []byte{socksVersion, status, 0, 1}
+		msg = append(msg, ip4...)
+	} else if ip16 := ip.To16(); ip16 != nil {
+		msg = []byte{socksVersion, status, 0, 4}
+		msg = append(msg, ip16...)
+	} else {
+		return errors.New("invalid SOCKS5 reply address")
+	}
+
+	p := make([]byte, 2)
+	binary.BigEndian.PutUint16(p, uint16(port))
+	msg = append(msg, p...)
+	_, err := s.local.Write(msg)
+	return err
 }

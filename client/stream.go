@@ -20,7 +20,11 @@ import (
 )
 
 func (c *client) streamHTTPConnection() (net.Conn, *bufio.Reader, error) {
-	u, err := url.Parse(c.sampleURL())
+	return c.streamHTTPConnectionTimeout(0)
+}
+
+func (c *client) streamHTTPConnectionTimeout(timeout time.Duration) (net.Conn, *bufio.Reader, error) {
+	u, err := url.Parse(c.tunnelURL())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -44,9 +48,16 @@ func (c *client) streamHTTPConnection() (net.Conn, *bufio.Reader, error) {
 		path = "/"
 	}
 
-	conn, err := net.Dial("tcp", net.JoinHostPort(host, port))
+	dialer := net.Dialer{}
+	if timeout > 0 {
+		dialer.Timeout = timeout
+	}
+	conn, err := dialer.Dial("tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		return nil, nil, err
+	}
+	if timeout > 0 {
+		_ = conn.SetDeadline(time.Now().Add(timeout))
 	}
 	if u.Scheme == "https" {
 		tlsConn := tls.Client(conn, &tls.Config{InsecureSkipVerify: c.cfg.skipTLSVerify, ServerName: host})
@@ -58,7 +69,11 @@ func (c *client) streamHTTPConnection() (net.Conn, *bufio.Reader, error) {
 	}
 
 	headers := cloneHeader(c.headers)
-	headers.Set("Host", u.Host)
+	hostHeader := headers.Get("Host")
+	if hostHeader == "" {
+		hostHeader = u.Host
+	}
+	headers.Del("Host")
 	headers.Set("Accept-Encoding", "identity")
 	headers.Set("Connection", "close")
 	headers.Del("Content-Length")
@@ -69,6 +84,9 @@ func (c *client) streamHTTPConnection() (net.Conn, *bufio.Reader, error) {
 	req.WriteString("POST ")
 	req.WriteString(path)
 	req.WriteString(" HTTP/1.1\r\n")
+	req.WriteString("Host: ")
+	req.WriteString(hostHeader)
+	req.WriteString("\r\n")
 	for key, values := range headers {
 		for _, value := range values {
 			req.WriteString(key)
@@ -99,6 +117,37 @@ func sendHTTPChunk(conn net.Conn, data []byte) error {
 func finishHTTPChunks(conn net.Conn) error {
 	_, err := conn.Write([]byte("0\r\n\r\n"))
 	return err
+}
+
+func waitForStreamUpload(uploadDone <-chan struct{}, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-uploadDone:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func abortStreamAfterDrain(uploadDone, readDone <-chan struct{}, timeout time.Duration, abort func()) {
+	select {
+	case <-uploadDone:
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-readDone:
+		case <-timer.C:
+			abort()
+		}
+	case <-readDone:
+	}
+}
+
+func closeFullDuplexAfterDrain(conn io.Closer, uploadDone, readDone <-chan struct{}, timeout time.Duration) {
+	abortStreamAfterDrain(uploadDone, readDone, timeout, func() {
+		_ = conn.Close()
+	})
 }
 
 func (s *session) sendFullDuplexFrame(conn net.Conn, sendMu *sync.Mutex, info map[string][]byte) error {
@@ -282,7 +331,7 @@ func (s *session) iterFullDuplexFrames(reader *bufio.Reader, headers map[string]
 }
 
 func (c *client) probeFullDuplexMode() bool {
-	conn, reader, err := c.streamHTTPConnection()
+	conn, reader, err := c.streamHTTPConnectionTimeout(5 * time.Second)
 	if err != nil {
 		c.logf(3, "[PROBE] full failed: %v", err)
 		return false
@@ -316,12 +365,12 @@ func (c *client) probeHTTP2StreamMode() bool {
 	defer pw.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, err := c.newRequest(http.MethodPost, c.sampleURL(), pr)
+	req, err := c.newRequest(http.MethodPost, c.tunnelURL(), pr)
 	if err != nil {
 		return false
 	}
 	req = req.WithContext(ctx)
-	req.Header = cloneHeader(c.headers)
+	c.applyHeaders(req)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	respCh := make(chan *http.Response, 1)
 	errCh := make(chan error, 1)
@@ -411,12 +460,12 @@ func (c *client) probeHTTP3StreamMode() bool {
 	defer pw.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, err := c.newRequest(http.MethodPost, c.sampleURL(), pr)
+	req, err := c.newRequest(http.MethodPost, c.tunnelURL(), pr)
 	if err != nil {
 		return false
 	}
 	req = req.WithContext(ctx)
-	req.Header = cloneHeader(c.headers)
+	c.applyHeaders(req)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	respCh := make(chan *http.Response, 1)
 	errCh := make(chan error, 1)
@@ -489,13 +538,16 @@ func (c *client) probeHTTP3StreamMode() bool {
 	}
 }
 
-func (s *session) fullDuplexUpload(conn net.Conn, sendMu *sync.Mutex, remoteClosed <-chan struct{}, uploadDone chan<- struct{}) {
+func (s *session) fullDuplexUpload(conn net.Conn, sendMu *sync.Mutex, remoteClosed <-chan struct{}, uploadDone chan<- struct{}, gracefulDisconnect chan<- struct{}) {
 	defer close(uploadDone)
 	localEOF := false
 	if s.cmd == "UDP" {
 		s.fullDuplexUDPUpload(conn, sendMu)
-		_ = s.sendFullDuplexFrame(conn, sendMu, map[string][]byte{"CMD": []byte("DISCONNECT"), "MARK": []byte(s.mark)})
-		_ = finishHTTPChunks(conn)
+		disconnectErr := s.sendFullDuplexFrame(conn, sendMu, map[string][]byte{"CMD": []byte("DISCONNECT"), "MARK": []byte(s.mark)})
+		finishErr := finishHTTPChunks(conn)
+		if disconnectErr == nil && finishErr == nil {
+			close(gracefulDisconnect)
+		}
 		return
 	}
 
@@ -504,7 +556,7 @@ func (s *session) fullDuplexUpload(conn net.Conn, sendMu *sync.Mutex, remoteClos
 		if len(buf) != s.currentReadBuf() {
 			buf = make([]byte, s.currentReadBuf())
 		}
-		n, err := s.local.Read(buf)
+		n, err := s.readLocal(buf)
 		if n > 0 {
 			data := append([]byte(nil), buf[:n]...)
 			if err := s.sendFullDuplexFrame(conn, sendMu, map[string][]byte{"CMD": []byte("DATA"), "MARK": []byte(s.mark), "DATA": data}); err != nil {
@@ -515,8 +567,7 @@ func (s *session) fullDuplexUpload(conn net.Conn, sendMu *sync.Mutex, remoteClos
 			s.logf(2, "[%s:%d] [%s] No.%d >>>> [%d byte]", s.target, s.port, s.mark, s.requestCount, len(data))
 		}
 		if err != nil {
-			if s.client.cfg.halfClose {
-				_ = s.sendFullDuplexFrame(conn, sendMu, map[string][]byte{"CMD": []byte("SHUT_WR"), "MARK": []byte(s.mark)})
+			if s.sendFullDuplexFrame(conn, sendMu, map[string][]byte{"CMD": []byte("SHUT_WR"), "MARK": []byte(s.mark)}) == nil {
 				s.halfMu.Lock()
 				s.localEOF = true
 				s.halfMu.Unlock()
@@ -526,30 +577,28 @@ func (s *session) fullDuplexUpload(conn net.Conn, sendMu *sync.Mutex, remoteClos
 		}
 	}
 
-	if s.client.cfg.halfClose && localEOF {
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.closed:
-				_ = finishHTTPChunks(conn)
-				return
-			case <-remoteClosed:
-				_ = finishHTTPChunks(conn)
-				return
-			case <-ticker.C:
-				if err := s.sendFullDuplexFrame(conn, sendMu, map[string][]byte{"CMD": []byte("HEARTBEAT"), "MARK": []byte(s.mark)}); err != nil {
-					_ = finishHTTPChunks(conn)
-					return
-				}
-			}
+	if localEOF {
+		timer := time.NewTimer(tcpDrainTimeout)
+		defer timer.Stop()
+		select {
+		case <-s.closed:
+			_ = finishHTTPChunks(conn)
+			return
+		case <-remoteClosed:
+			// Continue with an in-band DISCONNECT after every queued DATA and
+			// SHUT_WR frame has been written to this stream.
+		case <-timer.C:
 		}
 	}
 
+	var disconnectErr error
 	if !s.isClosed() {
-		_ = s.sendFullDuplexFrame(conn, sendMu, map[string][]byte{"CMD": []byte("DISCONNECT"), "MARK": []byte(s.mark)})
+		disconnectErr = s.sendFullDuplexFrame(conn, sendMu, map[string][]byte{"CMD": []byte("DISCONNECT"), "MARK": []byte(s.mark)})
 	}
-	_ = finishHTTPChunks(conn)
+	finishErr := finishHTTPChunks(conn)
+	if disconnectErr == nil && finishErr == nil && !s.isClosed() {
+		close(gracefulDisconnect)
+	}
 }
 
 func (s *session) fullDuplexUDPUpload(conn net.Conn, sendMu *sync.Mutex) {
@@ -561,7 +610,7 @@ func (s *session) fullDuplexUDPUpload(conn net.Conn, sendMu *sync.Mutex) {
 			if s.isClosed() || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			if time.Since(s.lastUDPUse) > time.Duration(s.client.cfg.udpTimeout)*time.Second {
+			if s.udpIdleExpired() {
 				return
 			}
 			continue
@@ -575,7 +624,10 @@ func (s *session) fullDuplexUDPUpload(conn net.Conn, sendMu *sync.Mutex) {
 			log.Printf("[UDP] dropping packet from non-client address %s", addr.String())
 			continue
 		}
-		s.lastUDPUse = time.Now()
+		if !s.prepareUDPDestination(&datagram) {
+			continue
+		}
+		s.touchUDPActivity()
 		for _, frag := range fragmentUDP(datagram.payload, s.client.cfg.udpFragSize) {
 			info := map[string][]byte{
 				"CMD":  []byte("DATA"),
@@ -597,13 +649,19 @@ func (s *session) fullDuplexUDPUpload(conn net.Conn, sendMu *sync.Mutex) {
 	}
 }
 
-func (s *session) http2StreamUpload(w io.WriteCloser, sendMu *sync.Mutex, remoteClosed <-chan struct{}, uploadDone chan<- struct{}) {
-	defer close(uploadDone)
-	defer w.Close()
+func (s *session) httpStreamUpload(w io.WriteCloser, sendMu *sync.Mutex, remoteClosed <-chan struct{}, uploadDone chan<- struct{}, gracefulDisconnect chan<- struct{}) {
+	graceful := false
+	defer func() {
+		closeErr := w.Close()
+		if graceful && closeErr == nil && !s.isClosed() {
+			close(gracefulDisconnect)
+		}
+		close(uploadDone)
+	}()
 	localEOF := false
 	if s.cmd == "UDP" {
 		s.http2StreamUDPUpload(w, sendMu)
-		_ = s.sendHTTP2StreamFrame(w, sendMu, map[string][]byte{"CMD": []byte("DISCONNECT"), "MARK": []byte(s.mark)})
+		graceful = s.sendHTTP2StreamFrame(w, sendMu, map[string][]byte{"CMD": []byte("DISCONNECT"), "MARK": []byte(s.mark)}) == nil
 		return
 	}
 
@@ -612,7 +670,7 @@ func (s *session) http2StreamUpload(w io.WriteCloser, sendMu *sync.Mutex, remote
 		if len(buf) != s.currentReadBuf() {
 			buf = make([]byte, s.currentReadBuf())
 		}
-		n, err := s.local.Read(buf)
+		n, err := s.readLocal(buf)
 		if n > 0 {
 			data := append([]byte(nil), buf[:n]...)
 			if err := s.sendHTTP2StreamFrame(w, sendMu, map[string][]byte{"CMD": []byte("DATA"), "MARK": []byte(s.mark), "DATA": data}); err != nil {
@@ -623,8 +681,7 @@ func (s *session) http2StreamUpload(w io.WriteCloser, sendMu *sync.Mutex, remote
 			s.logf(2, "[%s:%d] [%s] No.%d >>>> [%d byte]", s.target, s.port, s.mark, s.requestCount, len(data))
 		}
 		if err != nil {
-			if s.client.cfg.halfClose {
-				_ = s.sendHTTP2StreamFrame(w, sendMu, map[string][]byte{"CMD": []byte("SHUT_WR"), "MARK": []byte(s.mark)})
+			if s.sendHTTP2StreamFrame(w, sendMu, map[string][]byte{"CMD": []byte("SHUT_WR"), "MARK": []byte(s.mark)}) == nil {
 				s.halfMu.Lock()
 				s.localEOF = true
 				s.halfMu.Unlock()
@@ -634,25 +691,21 @@ func (s *session) http2StreamUpload(w io.WriteCloser, sendMu *sync.Mutex, remote
 		}
 	}
 
-	if s.client.cfg.halfClose && localEOF {
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.closed:
-				return
-			case <-remoteClosed:
-				return
-			case <-ticker.C:
-				if err := s.sendHTTP2StreamFrame(w, sendMu, map[string][]byte{"CMD": []byte("HEARTBEAT"), "MARK": []byte(s.mark)}); err != nil {
-					return
-				}
-			}
+	if localEOF {
+		timer := time.NewTimer(tcpDrainTimeout)
+		defer timer.Stop()
+		select {
+		case <-s.closed:
+			return
+		case <-remoteClosed:
+			// Continue with an in-band DISCONNECT after every queued DATA and
+			// SHUT_WR frame has been written to this stream.
+		case <-timer.C:
 		}
 	}
 
 	if !s.isClosed() {
-		_ = s.sendHTTP2StreamFrame(w, sendMu, map[string][]byte{"CMD": []byte("DISCONNECT"), "MARK": []byte(s.mark)})
+		graceful = s.sendHTTP2StreamFrame(w, sendMu, map[string][]byte{"CMD": []byte("DISCONNECT"), "MARK": []byte(s.mark)}) == nil
 	}
 }
 
@@ -665,7 +718,7 @@ func (s *session) http2StreamUDPUpload(w io.Writer, sendMu *sync.Mutex) {
 			if s.isClosed() || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			if time.Since(s.lastUDPUse) > time.Duration(s.client.cfg.udpTimeout)*time.Second {
+			if s.udpIdleExpired() {
 				return
 			}
 			continue
@@ -679,7 +732,10 @@ func (s *session) http2StreamUDPUpload(w io.Writer, sendMu *sync.Mutex) {
 			log.Printf("[UDP] dropping packet from non-client address %s", addr.String())
 			continue
 		}
-		s.lastUDPUse = time.Now()
+		if !s.prepareUDPDestination(&datagram) {
+			continue
+		}
+		s.touchUDPActivity()
 		for _, frag := range fragmentUDP(datagram.payload, s.client.cfg.udpFragSize) {
 			info := map[string][]byte{
 				"CMD":  []byte("DATA"),
@@ -702,7 +758,7 @@ func (s *session) http2StreamUDPUpload(w io.Writer, sendMu *sync.Mutex) {
 }
 
 func (s *session) fullDuplexExchange() bool {
-	conn, reader, err := s.client.streamHTTPConnection()
+	conn, reader, err := s.client.streamHTTPConnectionTimeout(fullDuplexSetupTimeout)
 	if err != nil {
 		log.Printf("[FULL-DUPLEX] %v", err)
 		s.close()
@@ -718,50 +774,57 @@ func (s *session) fullDuplexExchange() bool {
 
 	status, headers, err := readFullDuplexResponseHeaders(reader)
 	if err != nil || status < 200 || status >= 300 {
-		log.Printf("[FULL-DUPLEX] response status/read failed: %v", err)
+		log.Printf("[FULL-DUPLEX] response status/read failed: status=%d err=%v", status, err)
 		s.close()
 		return false
 	}
+	// The setup deadline covers dialing, TLS, and response headers. Streaming
+	// traffic is long-lived, so clear it once the server accepts the exchange.
+	_ = conn.SetDeadline(time.Time{})
 
 	remoteClosed := make(chan struct{})
 	var remoteOnce sync.Once
 	uploadDone := make(chan struct{})
-	go s.fullDuplexUpload(conn, sendMu, remoteClosed, uploadDone)
+	gracefulDisconnect := make(chan struct{})
+	go s.fullDuplexUpload(conn, sendMu, remoteClosed, uploadDone, gracefulDisconnect)
+
+	// Writing the final request chunk does not mean the server has consumed all
+	// preceding stream frames. Give the response reader a bounded grace period
+	// before forcing the connection closed, otherwise a slower request consumer
+	// can lose the final queued DATA frames.
+	readDone := make(chan struct{})
+	go closeFullDuplexAfterDrain(conn, uploadDone, readDone, tcpDrainTimeout)
 
 	succeeded := false
-	remoteEOF := false
 	err = s.iterFullDuplexFrames(reader, headers, func(rinfo map[string][]byte) bool {
 		if s.isClosed() {
 			return false
 		}
 		succeeded = true
 		if s.client.cfg.halfClose && string(rinfo["CMD"]) == "SHUT_WR" {
-			remoteEOF = true
 			remoteOnce.Do(func() { close(remoteClosed) })
 		}
-		keep := s.handleDownlinkInfo(rinfo)
-		if s.client.cfg.halfClose {
-			select {
-			case <-uploadDone:
-				if s.halfComplete() {
-					return false
-				}
-			default:
-			}
-		}
-		return keep
+		return s.handleDownlinkInfo(rinfo)
 	})
+	close(readDone)
 	remoteOnce.Do(func() { close(remoteClosed) })
-	if err != nil && !s.isClosed() {
+	uploadFinished := waitForStreamUpload(uploadDone, tcpDrainTimeout)
+	graceful := false
+	select {
+	case <-gracefulDisconnect:
+		graceful = true
+	default:
+	}
+	if err != nil && !s.isClosed() && !graceful {
 		log.Printf("[FULL-DUPLEX] %v", err)
 	}
 
-	if s.cmd != "UDP" && remoteEOF {
-		s.closeIfHalfComplete()
-	} else if !s.isClosed() && !succeeded {
-		s.close()
-	} else if !s.isClosed() && succeeded {
-		s.close()
+	if !s.isClosed() {
+		if uploadFinished && graceful && err == nil {
+			s.closeLocalOnly()
+		} else {
+			s.close()
+		}
 	}
 	return succeeded
 }
@@ -772,14 +835,14 @@ func (s *session) http2StreamExchange() bool {
 	defer pw.Close()
 	ctx, cancel := s.context()
 	defer cancel()
-	req, err := s.client.newRequest(http.MethodPost, s.client.sampleURL(), pr)
+	req, err := s.client.newRequest(http.MethodPost, s.client.tunnelURL(), pr)
 	if err != nil {
 		log.Printf("[H2] %v", err)
 		s.close()
 		return false
 	}
 	req = req.WithContext(ctx)
-	req.Header = cloneHeader(s.client.headers)
+	s.client.applyHeaders(req)
 	req.Header.Set("Content-Type", "application/octet-stream")
 
 	respCh := make(chan *http.Response, 1)
@@ -801,25 +864,39 @@ func (s *session) http2StreamExchange() bool {
 	}()
 
 	sendMu := &sync.Mutex{}
-	if err := s.sendHTTP2StreamFrame(pw, sendMu, map[string][]byte{"CMD": []byte("DUPLEX"), "MARK": []byte(s.mark)}); err != nil {
-		_ = pw.Close()
-		s.close()
-		return false
-	}
-
 	var resp *http.Response
-	select {
-	case err := <-errCh:
-		log.Printf("[H2] request failed: %v", err)
-		_ = pw.Close()
-		s.close()
-		return false
-	case resp = <-respCh:
-	case <-time.After(10 * time.Second):
-		log.Printf("[H2] response timeout")
-		_ = pw.Close()
-		s.close()
-		return false
+	writeCh := make(chan error, 1)
+	go func() {
+		writeCh <- s.sendHTTP2StreamFrame(pw, sendMu, map[string][]byte{"CMD": []byte("DUPLEX"), "MARK": []byte(s.mark)})
+	}()
+	wroteSetup := false
+	setupTimer := time.NewTimer(10 * time.Second)
+	defer setupTimer.Stop()
+	for !wroteSetup || resp == nil {
+		select {
+		case err := <-writeCh:
+			if err != nil {
+				_ = pw.Close()
+				s.close()
+				return false
+			}
+			wroteSetup = true
+		case err := <-errCh:
+			log.Printf("[H2] request failed: %v", err)
+			_ = pw.Close()
+			s.close()
+			return false
+		case resp = <-respCh:
+		case <-setupTimer.C:
+			log.Printf("[H2] response timeout")
+			_ = pw.CloseWithError(context.DeadlineExceeded)
+			s.close()
+			return false
+		case <-ctx.Done():
+			_ = pw.CloseWithError(ctx.Err())
+			s.close()
+			return false
+		}
 	}
 	defer resp.Body.Close()
 	if resp.ProtoMajor != 2 || resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -832,15 +909,23 @@ func (s *session) http2StreamExchange() bool {
 	remoteClosed := make(chan struct{})
 	var remoteOnce sync.Once
 	uploadDone := make(chan struct{})
-	go s.http2StreamUpload(pw, sendMu, remoteClosed, uploadDone)
+	gracefulDisconnect := make(chan struct{})
+	go s.httpStreamUpload(pw, sendMu, remoteClosed, uploadDone, gracefulDisconnect)
+
+	readDone := make(chan struct{})
+	go abortStreamAfterDrain(uploadDone, readDone, tcpDrainTimeout, func() {
+		cancel()
+		_ = resp.Body.Close()
+	})
 
 	succeeded := false
-	remoteEOF := false
+	var readErr error
 	reader := bufio.NewReader(resp.Body)
 	for {
 		rinfo, err := s.client.codec.readStreamFrame(reader)
 		if err != nil {
-			if !s.isClosed() {
+			readErr = err
+			if !s.isClosed() && !errors.Is(err, io.EOF) {
 				log.Printf("[H2] %v", err)
 			}
 			break
@@ -850,31 +935,27 @@ func (s *session) http2StreamExchange() bool {
 		}
 		succeeded = true
 		if s.client.cfg.halfClose && string(rinfo["CMD"]) == "SHUT_WR" {
-			remoteEOF = true
 			remoteOnce.Do(func() { close(remoteClosed) })
 		}
-		keep := s.handleDownlinkInfo(rinfo)
-		if s.client.cfg.halfClose {
-			select {
-			case <-uploadDone:
-				if s.halfComplete() {
-					remoteOnce.Do(func() { close(remoteClosed) })
-					return true
-				}
-			default:
-			}
-		}
-		if !keep {
+		if !s.handleDownlinkInfo(rinfo) {
 			break
 		}
 	}
+	close(readDone)
 	remoteOnce.Do(func() { close(remoteClosed) })
-	if s.cmd != "UDP" && remoteEOF {
-		s.closeIfHalfComplete()
-	} else if !s.isClosed() && !succeeded {
-		s.close()
-	} else if !s.isClosed() && succeeded {
-		s.close()
+	uploadFinished := waitForStreamUpload(uploadDone, tcpDrainTimeout)
+	graceful := false
+	select {
+	case <-gracefulDisconnect:
+		graceful = true
+	default:
+	}
+	if !s.isClosed() {
+		if uploadFinished && graceful && (readErr == nil || errors.Is(readErr, io.EOF)) {
+			s.closeLocalOnly()
+		} else {
+			s.close()
+		}
 	}
 	return succeeded
 }
@@ -885,14 +966,14 @@ func (s *session) http3StreamExchange() bool {
 	defer pw.Close()
 	ctx, cancel := s.context()
 	defer cancel()
-	req, err := s.client.newRequest(http.MethodPost, s.client.sampleURL(), pr)
+	req, err := s.client.newRequest(http.MethodPost, s.client.tunnelURL(), pr)
 	if err != nil {
 		log.Printf("[H3] %v", err)
 		s.close()
 		return false
 	}
 	req = req.WithContext(ctx)
-	req.Header = cloneHeader(s.client.headers)
+	s.client.applyHeaders(req)
 	req.Header.Set("Content-Type", "application/octet-stream")
 
 	h3Client, h3Transport := s.client.h3Client()
@@ -916,25 +997,39 @@ func (s *session) http3StreamExchange() bool {
 	}()
 
 	sendMu := &sync.Mutex{}
-	if err := s.sendHTTP3StreamFrame(pw, sendMu, map[string][]byte{"CMD": []byte("DUPLEX"), "MARK": []byte(s.mark)}); err != nil {
-		_ = pw.Close()
-		s.close()
-		return false
-	}
-
 	var resp *http.Response
-	select {
-	case err := <-errCh:
-		log.Printf("[H3] request failed: %v", err)
-		_ = pw.Close()
-		s.close()
-		return false
-	case resp = <-respCh:
-	case <-time.After(10 * time.Second):
-		log.Printf("[H3] response timeout")
-		_ = pw.Close()
-		s.close()
-		return false
+	writeCh := make(chan error, 1)
+	go func() {
+		writeCh <- s.sendHTTP3StreamFrame(pw, sendMu, map[string][]byte{"CMD": []byte("DUPLEX"), "MARK": []byte(s.mark)})
+	}()
+	wroteSetup := false
+	setupTimer := time.NewTimer(10 * time.Second)
+	defer setupTimer.Stop()
+	for !wroteSetup || resp == nil {
+		select {
+		case err := <-writeCh:
+			if err != nil {
+				_ = pw.Close()
+				s.close()
+				return false
+			}
+			wroteSetup = true
+		case err := <-errCh:
+			log.Printf("[H3] request failed: %v", err)
+			_ = pw.Close()
+			s.close()
+			return false
+		case resp = <-respCh:
+		case <-setupTimer.C:
+			log.Printf("[H3] response timeout")
+			_ = pw.CloseWithError(context.DeadlineExceeded)
+			s.close()
+			return false
+		case <-ctx.Done():
+			_ = pw.CloseWithError(ctx.Err())
+			s.close()
+			return false
+		}
 	}
 	defer resp.Body.Close()
 	if resp.ProtoMajor != 3 || resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -947,15 +1042,23 @@ func (s *session) http3StreamExchange() bool {
 	remoteClosed := make(chan struct{})
 	var remoteOnce sync.Once
 	uploadDone := make(chan struct{})
-	go s.http2StreamUpload(pw, sendMu, remoteClosed, uploadDone)
+	gracefulDisconnect := make(chan struct{})
+	go s.httpStreamUpload(pw, sendMu, remoteClosed, uploadDone, gracefulDisconnect)
+
+	readDone := make(chan struct{})
+	go abortStreamAfterDrain(uploadDone, readDone, tcpDrainTimeout, func() {
+		cancel()
+		_ = resp.Body.Close()
+	})
 
 	succeeded := false
-	remoteEOF := false
+	var readErr error
 	reader := bufio.NewReader(resp.Body)
 	for {
 		rinfo, err := s.client.codec.readStreamFrame(reader)
 		if err != nil {
-			if !s.isClosed() {
+			readErr = err
+			if !s.isClosed() && !errors.Is(err, io.EOF) {
 				log.Printf("[H3] %v", err)
 			}
 			break
@@ -965,31 +1068,27 @@ func (s *session) http3StreamExchange() bool {
 		}
 		succeeded = true
 		if s.client.cfg.halfClose && string(rinfo["CMD"]) == "SHUT_WR" {
-			remoteEOF = true
 			remoteOnce.Do(func() { close(remoteClosed) })
 		}
-		keep := s.handleDownlinkInfo(rinfo)
-		if s.client.cfg.halfClose {
-			select {
-			case <-uploadDone:
-				if s.halfComplete() {
-					remoteOnce.Do(func() { close(remoteClosed) })
-					return true
-				}
-			default:
-			}
-		}
-		if !keep {
+		if !s.handleDownlinkInfo(rinfo) {
 			break
 		}
 	}
+	close(readDone)
 	remoteOnce.Do(func() { close(remoteClosed) })
-	if s.cmd != "UDP" && remoteEOF {
-		s.closeIfHalfComplete()
-	} else if !s.isClosed() && !succeeded {
-		s.close()
-	} else if !s.isClosed() && succeeded {
-		s.close()
+	uploadFinished := waitForStreamUpload(uploadDone, tcpDrainTimeout)
+	graceful := false
+	select {
+	case <-gracefulDisconnect:
+		graceful = true
+	default:
+	}
+	if !s.isClosed() {
+		if uploadFinished && graceful && (readErr == nil || errors.Is(readErr, io.EOF)) {
+			s.closeLocalOnly()
+		} else {
+			s.close()
+		}
 	}
 	return succeeded
 }

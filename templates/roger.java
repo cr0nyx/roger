@@ -19,6 +19,16 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
     public static final int MAX_STREAM_FRAME_SIZE = 2 * 1024 * 1024;
     public static final int MAX_HTTP_BODY_SIZE = 3 * 1024 * 1024;
     public static final int MAX_REDIRECT_BODY_SIZE = 4 * 1024 * 1024;
+    public static final int MAX_READ_BUFFER_SIZE = 1024 * 1024;
+    public static final int MAX_READ_SIZE = 1024 * 1024;
+    public static final int MAX_UDP_FRAGMENT_SIZE = 65507;
+    public static final long UDP_REASSEMBLY_TTL_MS = 30000L;
+    public static final int MAX_UDP_REASSEMBLY_SETS = 64;
+    public static final int MAX_UDP_REASSEMBLY_FRAGMENTS = 4096;
+    public static final int MIN_UDP_FRAGMENT_SIZE = (MAX_UDP_FRAGMENT_SIZE + MAX_UDP_REASSEMBLY_FRAGMENTS - 1) / MAX_UDP_REASSEMBLY_FRAGMENTS;
+    public static final long TCP_SEND_TIMEOUT_MS = 5000L;
+    public static final long UDP_SEND_TIMEOUT_MS = 3000L;
+    public static final long FULL_DUPLEX_UPLOAD_DRAIN_MS = 5000L;
 
     private char[] en;
     private byte[] de;
@@ -28,6 +38,11 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
     public static java.util.Map<String,Boolean> remoteWriteNotified = new java.util.concurrent.ConcurrentHashMap<>();
     public static java.util.Map<String,Object[]> settings = new java.util.concurrent.ConcurrentHashMap<>();
     public static java.util.Map<Thread,Object[]> threadArgs = new java.util.concurrent.ConcurrentHashMap<>();
+    public static java.util.Map<String,Long> sessionActivity = new java.util.concurrent.ConcurrentHashMap<>();
+    public static java.util.Map<String,Object> sessionReservations = new java.util.concurrent.ConcurrentHashMap<String,Object>();
+    public static final Object sessionAdmissionLock = new Object();
+    public static volatile long nextSessionCleanupAt = 0L;
+    public static final long SESSION_CLEANUP_INTERVAL_MS = 30000L;
 
     public int intSetting(Object[] info, int key, int fallback) {
         try {
@@ -37,6 +52,23 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
         } catch (Exception e) {
             return fallback;
         }
+    }
+
+    public int boundedIntSetting(Object[] info, int key, int fallback, int maximum) {
+        int value = intSetting(info, key, fallback);
+        return value <= maximum ? value : fallback;
+    }
+
+    public int udpFragmentSetting(Object[] info, int key, int fallback) {
+        int value = intSetting(info, key, fallback);
+        return value >= MIN_UDP_FRAGMENT_SIZE && value <= MAX_UDP_FRAGMENT_SIZE ? value : fallback;
+    }
+
+    public Object[] normalizeSettings(Object[] value) {
+        if (((Integer)value[0]).intValue() > ((Integer)value[1]).intValue()) {
+            value[0] = value[1];
+        }
+        return value;
     }
 
     public boolean boolSetting(Object[] info, int key, boolean fallback) {
@@ -60,15 +92,15 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
     }
 
     public Object[] settingsFromInfo(Object[] info, int READBUFOPT, int MAXREADOPT, int UDPFRAGOPT, int HALFCLOSEOPT, int SERVERCOMPOPT, int SERVERLIMITOPT, int UDPTIMEOUTOPT, int READBUF, int MAXREADSIZE, int UDPFRAGSIZE, int UDP_IDLE_TIMEOUT, boolean HALF_CLOSE_MODE) {
-        return new Object[]{
-            new Integer(intSetting(info, READBUFOPT, READBUF)),
-            new Integer(intSetting(info, MAXREADOPT, MAXREADSIZE)),
-            new Integer(intSetting(info, UDPFRAGOPT, UDPFRAGSIZE)),
+        return normalizeSettings(new Object[]{
+            new Integer(boundedIntSetting(info, READBUFOPT, READBUF, MAX_READ_BUFFER_SIZE)),
+            new Integer(boundedIntSetting(info, MAXREADOPT, MAXREADSIZE, MAX_READ_SIZE)),
+            new Integer(udpFragmentSetting(info, UDPFRAGOPT, UDPFRAGSIZE)),
             new Boolean(boolSetting(info, HALFCLOSEOPT, HALF_CLOSE_MODE)),
             compressionSetting(info, SERVERCOMPOPT, "optimal"),
-            new Integer(intSetting(info, SERVERLIMITOPT, 1024)),
+            new Integer(boundedIntSetting(info, SERVERLIMITOPT, 1024, MAX_RAW_DATA_SIZE)),
             new Integer(intSetting(info, UDPTIMEOUTOPT, UDP_IDLE_TIMEOUT))
-        };
+        });
     }
 
     public Object[] getSettings(String mark, int READBUF, int MAXREADSIZE, int UDPFRAGSIZE, int UDP_IDLE_TIMEOUT, boolean HALF_CLOSE_MODE) {
@@ -79,36 +111,202 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
 
     public Object[] updateSettingsFromInfo(Object[] current, Object[] info, int READBUFOPT, int MAXREADOPT, int UDPFRAGOPT, int HALFCLOSEOPT, int SERVERCOMPOPT, int SERVERLIMITOPT, int UDPTIMEOUTOPT) {
         Object[] updated = new Object[]{current[0], current[1], current[2], current[3], current[4], current[5], current[6]};
-        if (info[READBUFOPT] != null) updated[0] = new Integer(intSetting(info, READBUFOPT, ((Integer)updated[0]).intValue()));
-        if (info[MAXREADOPT] != null) updated[1] = new Integer(intSetting(info, MAXREADOPT, ((Integer)updated[1]).intValue()));
-        if (info[UDPFRAGOPT] != null) updated[2] = new Integer(intSetting(info, UDPFRAGOPT, ((Integer)updated[2]).intValue()));
+        if (info[READBUFOPT] != null) updated[0] = new Integer(boundedIntSetting(info, READBUFOPT, ((Integer)updated[0]).intValue(), MAX_READ_BUFFER_SIZE));
+        if (info[MAXREADOPT] != null) updated[1] = new Integer(boundedIntSetting(info, MAXREADOPT, ((Integer)updated[1]).intValue(), MAX_READ_SIZE));
+        if (info[UDPFRAGOPT] != null) updated[2] = new Integer(udpFragmentSetting(info, UDPFRAGOPT, ((Integer)updated[2]).intValue()));
         if (info[HALFCLOSEOPT] != null) updated[3] = new Boolean(boolSetting(info, HALFCLOSEOPT, ((Boolean)updated[3]).booleanValue()));
         if (info[SERVERCOMPOPT] != null) updated[4] = compressionSetting(info, SERVERCOMPOPT, (String)updated[4]);
-        if (info[SERVERLIMITOPT] != null) updated[5] = new Integer(intSetting(info, SERVERLIMITOPT, ((Integer)updated[5]).intValue()));
+        if (info[SERVERLIMITOPT] != null) updated[5] = new Integer(boundedIntSetting(info, SERVERLIMITOPT, ((Integer)updated[5]).intValue(), MAX_RAW_DATA_SIZE));
         if (info[UDPTIMEOUTOPT] != null) updated[6] = new Integer(intSetting(info, UDPTIMEOUTOPT, ((Integer)updated[6]).intValue()));
-        return updated;
+        return normalizeSettings(updated);
     }
 
-    public void closeSession(String mark) {
-        Object sessionObject = sessions.remove(mark);
+    public void closeSessionObject(Object sessionObject) {
         try {
             if (sessionObject instanceof java.util.Map) {
-                Object channel = ((java.util.Map)sessionObject).get("channel");
-                if (channel instanceof Channel) {
-                    ((Channel)channel).close();
+                synchronized (sessionObject) {
+                    Object channel = ((java.util.Map)sessionObject).get("channel");
+                    if (channel instanceof Channel) {
+                        ((Channel)channel).close();
+                    }
                 }
             } else if (sessionObject instanceof Channel) {
                 ((Channel)sessionObject).close();
             }
         } catch (Exception e) {
         }
+    }
+
+    public void clearSessionMetadata(String mark) {
         settings.remove(mark);
         remoteWriteClosed.remove(mark);
         remoteWriteNotified.remove(mark);
+        sessionActivity.remove(mark);
     }
 
-    public boolean fillDownlinkFrame(Object[] rinfo, String mark, int DATA, int CMD, int STATUS, int ERROR, int IP, int PORT, int UDPFRAG, int READBUF, int MAXREADSIZE, int UDPFRAGSIZE, int UDP_IDLE_TIMEOUT, boolean HALF_CLOSE_MODE, int UDPMAXSIZE) {
-        Object channel = sessions.get(mark);
+    public void closeSession(String mark) {
+        if (mark == null) return;
+        Object sessionObject;
+        synchronized (sessionAdmissionLock) {
+            sessionObject = sessions.remove(mark);
+            clearSessionMetadata(mark);
+            sessionReservations.remove(mark);
+        }
+        closeSessionObject(sessionObject);
+    }
+
+    public boolean closeSessionIfCurrent(String mark, Object expectedSession) {
+        if (mark == null || expectedSession == null) return false;
+        boolean removed;
+        synchronized (sessionAdmissionLock) {
+            removed = sessions.remove(mark, expectedSession);
+            if (removed) {
+                clearSessionMetadata(mark);
+            }
+        }
+        closeSessionObject(expectedSession);
+        return removed;
+    }
+
+    public void touchSession(String mark) {
+        if (mark == null) return;
+        Object sessionObject = sessions.get(mark);
+        if (sessionObject == null) return;
+        synchronized (sessionObject) {
+            if (sessions.get(mark) == sessionObject) {
+                sessionActivity.put(mark, new Long(System.currentTimeMillis()));
+            }
+        }
+    }
+
+    public void cleanupExpiredSessions(long now, long idleTimeoutMs) {
+        if (idleTimeoutMs <= 0) return;
+        for (java.util.Map.Entry<String,Object> reservation : sessionReservations.entrySet()) {
+            Object token = reservation.getValue();
+            long reservedAt = token instanceof Object[] && ((Object[])token).length > 0 && ((Object[])token)[0] instanceof Long
+                    ? ((Long)((Object[])token)[0]).longValue()
+                    : now;
+            if (now - reservedAt > Math.max(idleTimeoutMs, 30000L)) {
+                cancelSessionReservation(reservation.getKey(), token);
+            }
+        }
+        for (java.util.Map.Entry<String,Long> entry : sessionActivity.entrySet()) {
+            Long lastActivity = entry.getValue();
+            if (lastActivity == null || now - lastActivity.longValue() <= idleTimeoutMs) continue;
+            String mark = entry.getKey();
+            Object sessionObject = sessions.get(mark);
+            if (sessionObject == null) {
+                sessionActivity.remove(mark, lastActivity);
+                settings.remove(mark);
+                remoteWriteClosed.remove(mark);
+                remoteWriteNotified.remove(mark);
+                continue;
+            }
+            synchronized (sessionObject) {
+                Long currentActivity = sessionActivity.get(mark);
+                if (sessions.get(mark) == sessionObject && currentActivity != null && currentActivity.equals(lastActivity) && now - currentActivity.longValue() > idleTimeoutMs) {
+                    closeSessionIfCurrent(mark, sessionObject);
+                }
+            }
+        }
+    }
+
+    public void maybeCleanupExpiredSessions(long now, long idleTimeoutMs) {
+        if (now < nextSessionCleanupAt) return;
+        synchronized (sessionActivity) {
+            if (now < nextSessionCleanupAt) return;
+            nextSessionCleanupAt = now + SESSION_CLEANUP_INTERVAL_MS;
+        }
+        cleanupExpiredSessions(now, idleTimeoutMs);
+    }
+
+    public boolean sessionMarkInUse(String mark) {
+        return sessions.containsKey(mark) || sessionReservations.containsKey(mark);
+    }
+
+    public Object prepareSession(String mark, int maxServerSessions) {
+        synchronized (sessionAdmissionLock) {
+            if (sessions.containsKey(mark) || sessionReservations.containsKey(mark)) {
+                return null;
+            }
+            if (maxServerSessions <= 0 || sessions.size() + sessionReservations.size() >= maxServerSessions) {
+                return null;
+            }
+            Object reservation = new Object[]{new Long(System.currentTimeMillis())};
+            sessionReservations.put(mark, reservation);
+            return reservation;
+        }
+    }
+
+    public boolean commitSession(String mark, Object reservation, Object session, Object[] sessionSettings) {
+        synchronized (sessionAdmissionLock) {
+            if (reservation == null || sessionReservations.get(mark) != reservation || sessions.containsKey(mark)) {
+                return false;
+            }
+            sessionReservations.remove(mark, reservation);
+            sessions.put(mark, session);
+            settings.put(mark, sessionSettings);
+            remoteWriteClosed.put(mark, Boolean.FALSE);
+            remoteWriteNotified.remove(mark);
+            sessionActivity.put(mark, new Long(System.currentTimeMillis()));
+            return true;
+        }
+    }
+
+    public boolean cancelSessionReservation(String mark, Object reservation) {
+        if (mark == null || reservation == null) return false;
+        synchronized (sessionAdmissionLock) {
+            return sessionReservations.remove(mark, reservation);
+        }
+    }
+
+    public SocketChannel openConnectedSocketChannel(String target, int port, int timeoutMs) throws Exception {
+        SocketChannel socketChannel = SocketChannel.open();
+        boolean connected = false;
+        try {
+            socketChannel.socket().connect(new InetSocketAddress(target, port), timeoutMs);
+            socketChannel.configureBlocking(false);
+            connected = true;
+            return socketChannel;
+        } finally {
+            if (!connected) {
+                try { socketChannel.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    public DatagramChannel openDatagramChannel(String target) throws Exception {
+        InetAddress address = InetAddress.getByName(target);
+        return DatagramChannel.open(address instanceof Inet6Address
+                ? StandardProtocolFamily.INET6
+                : StandardProtocolFamily.INET);
+    }
+
+    public DatagramChannel openBoundDatagramChannel(String target, int port) throws Exception {
+        InetAddress address = InetAddress.getByName(target);
+        DatagramChannel channel = DatagramChannel.open(address instanceof Inet6Address
+                ? StandardProtocolFamily.INET6
+                : StandardProtocolFamily.INET);
+        boolean bound = false;
+        try {
+            channel.bind(new InetSocketAddress(address, port));
+            bound = true;
+            return channel;
+        } finally {
+            if (!bound) {
+                try { channel.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    public boolean fillDownlinkFrame(Object[] rinfo, String mark, Object expectedSession, int DATA, int CMD, int STATUS, int ERROR, int IP, int PORT, int UDPFRAG, int READBUF, int MAXREADSIZE, int UDPFRAGSIZE, int UDP_IDLE_TIMEOUT, boolean HALF_CLOSE_MODE, int UDPMAXSIZE) {
+        if (expectedSession == null || sessions.get(mark) != expectedSession) {
+            rinfo[STATUS] = "FAIL";
+            rinfo[ERROR] = "Session is closed";
+            return true;
+        }
+        touchSession(mark);
+        Object channel = expectedSession;
         Object[] sessionSettings = getSettings(mark, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
         int sessionReadbuf = ((Integer)sessionSettings[0]).intValue();
         int sessionMaxread = ((Integer)sessionSettings[1]).intValue();
@@ -154,11 +352,9 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
                             rinfo[CMD] = "HEARTBEAT";
                         }
                     } else {
-                        sessions.remove(mark);
-                        remoteWriteClosed.remove(mark);
-                        remoteWriteNotified.remove(mark);
                         rinfo[STATUS] = "FAIL";
                         rinfo[ERROR] = "Session is closed";
+                        closeSessionIfCurrent(mark, channel);
                     }
                     return !sessionHalfClose;
                 }
@@ -167,6 +363,7 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
             } catch (Exception e) {
                 rinfo[STATUS] = "FAIL";
                 rinfo[ERROR] = e.toString();
+                closeSessionIfCurrent(mark, channel);
                 return true;
             }
         } else if (channel instanceof ServerSocketChannel) {
@@ -177,13 +374,11 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
             java.util.Map udpSession = (java.util.Map)channel;
             DatagramChannel datagramChannel = (DatagramChannel)udpSession.get("channel");
             java.util.LinkedList udpOut = (java.util.LinkedList)udpSession.get("out");
+            synchronized (udpSession) {
             try {
                 Long lastActivity = (Long)udpSession.get("lastActivity");
                 if (lastActivity != null && System.currentTimeMillis() - lastActivity.longValue() > sessionUdpTimeout * 1000L) {
-                    if (datagramChannel != null) {
-                        datagramChannel.close();
-                    }
-                    sessions.remove(mark);
+                    closeSessionIfCurrent(mark, channel);
                     rinfo[STATUS] = "FAIL";
                     rinfo[ERROR] = "Session is closed";
                     return true;
@@ -238,28 +433,62 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
             } catch (Exception e) {
                 rinfo[STATUS] = "FAIL";
                 rinfo[ERROR] = e.toString();
+                closeSessionIfCurrent(mark, channel);
                 return true;
             }
+            }
         }
+        closeSessionIfCurrent(mark, channel);
         rinfo[STATUS] = "FAIL";
         rinfo[ERROR] = "Session is closed";
         return true;
     }
 
     public void writeAll(SocketChannel channel, byte[] data) throws Exception {
+        writeAll(channel, data, TCP_SEND_TIMEOUT_MS);
+    }
+
+    public void writeAll(SocketChannel channel, byte[] data, long timeoutMs) throws Exception {
         ByteBuffer buf = ByteBuffer.wrap(data);
+        long timeoutNanos = Math.max(1L, timeoutMs) * 1000000L;
+        long deadline = System.nanoTime() + timeoutNanos;
         while (buf.hasRemaining()) {
+            if (System.nanoTime() >= deadline) {
+                throw new java.net.SocketTimeoutException("Timed out writing TCP data");
+            }
             int n = channel.write(buf);
             if (n == 0) {
                 Thread.sleep(1);
+            } else {
+                deadline = System.nanoTime() + timeoutNanos;
             }
         }
     }
 
+    public void writeTcpData(SocketChannel channel, byte[] data) throws Exception {
+        synchronized (channel) {
+            writeAll(channel, data);
+        }
+    }
+
+    public void shutdownTcpWrite(SocketChannel channel) throws Exception {
+        synchronized (channel) {
+            channel.socket().shutdownOutput();
+        }
+    }
+
     public void writeAll(DatagramChannel channel, ByteBuffer buf, SocketAddress address) throws Exception {
+        writeAll(channel, buf, address, UDP_SEND_TIMEOUT_MS);
+    }
+
+    public void writeAll(DatagramChannel channel, ByteBuffer buf, SocketAddress address, long timeoutMs) throws Exception {
+        long deadline = System.currentTimeMillis() + Math.max(1L, timeoutMs);
         while (buf.hasRemaining()) {
             int n = channel.send(buf, address);
             if (n == 0) {
+                if (System.currentTimeMillis() >= deadline) {
+                    throw new java.net.SocketTimeoutException("Timed out sending UDP datagram");
+                }
                 Thread.sleep(1);
             }
         }
@@ -346,6 +575,7 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
         if (cmd == null || "HEARTBEAT".equals(cmd)) {
             return;
         }
+        touchSession(mark);
         Object channel = sessions.get(mark);
         if ("UPDATE_SETTINGS".equals(cmd)) {
             Object[] sessionSettings = (Object[])settings.get(mark);
@@ -355,22 +585,12 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
             return;
         }
         if ("DISCONNECT".equals(cmd)) {
-            if (channel instanceof Channel) {
-                ((Channel)channel).close();
-            } else if (channel instanceof java.util.Map) {
-                Object udpChannel = ((java.util.Map)channel).get("channel");
-                if (udpChannel instanceof Channel) {
-                    ((Channel)udpChannel).close();
-                }
-            }
-            sessions.remove(mark);
-            remoteWriteClosed.remove(mark);
-            remoteWriteNotified.remove(mark);
+            closeSession(mark);
             return;
         }
         if ("SHUT_WR".equals(cmd)) {
             if (channel instanceof SocketChannel) {
-                ((SocketChannel)channel).socket().shutdownOutput();
+                shutdownTcpWrite((SocketChannel)channel);
             }
             return;
         }
@@ -379,18 +599,20 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
         }
         byte[] writeData = (byte[])info[DATA];
         if (channel instanceof SocketChannel) {
-            writeAll((SocketChannel)channel, writeData);
+            writeTcpData((SocketChannel)channel, writeData);
         } else if (channel instanceof java.util.Map) {
             java.util.Map udpSession = (java.util.Map)channel;
-            DatagramChannel datagramChannel = (DatagramChannel)udpSession.get("channel");
-            String target = (String) info[IP];
-            int port = Integer.parseInt((String) info[PORT]);
-            writeData = udpReassembleFragment((java.util.Map<Integer, Object[]>)udpSession.get("in"), writeData, (byte[]) info[UDPFRAG], UDPMAXSIZE);
-            udpSession.put("lastActivity", new Long(System.currentTimeMillis()));
-            if (writeData == null) {
-                return;
+            synchronized (udpSession) {
+                DatagramChannel datagramChannel = (DatagramChannel)udpSession.get("channel");
+                String target = (String) info[IP];
+                int port = Integer.parseInt((String) info[PORT]);
+                writeData = udpReassembleFragment((java.util.Map<Integer, Object[]>)udpSession.get("in"), writeData, (byte[]) info[UDPFRAG], UDPMAXSIZE);
+                udpSession.put("lastActivity", new Long(System.currentTimeMillis()));
+                if (writeData == null) {
+                    return;
+                }
+                writeAll(datagramChannel, ByteBuffer.wrap(writeData), new InetSocketAddress(target, port));
             }
-            writeAll(datagramChannel, ByteBuffer.wrap(writeData), new InetSocketAddress(target, port));
         }
     }
 
@@ -420,6 +642,22 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
         }
     }
 
+    public void waitForUplinkThread(Thread uplink) {
+        if (uplink == null || uplink == Thread.currentThread()) {
+            return;
+        }
+        try {
+            uplink.join(FULL_DUPLEX_UPLOAD_DRAIN_MS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    public void cleanupFullDuplex(String mark, Object channel, Thread uplink) {
+        waitForUplinkThread(uplink);
+        closeSessionIfCurrent(mark, channel);
+    }
+
     public void handleFullDuplex(final InputStream in, final Writer out, final Object[] firstInfo, final int DATA, final int CMD, final int STATUS, final int ERROR, final int IP, final int PORT, final int UDPFRAG, final int READBUF, final int MAXREADSIZE, final int UDPFRAGSIZE, final int UDP_IDLE_TIMEOUT, final boolean HALF_CLOSE_MODE, final int UDPMAXSIZE, final int BLV_L_OFFSET) throws Exception {
         final String mark = (String)firstInfo[3];
         if ("PROBE".equals((String)firstInfo[CMD])) {
@@ -435,17 +673,22 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
         }
         final Object[] responseSettings = getSettings(mark, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
 
+        Thread uplink = null;
         try {
-            Thread uplink = new Thread(this);
+            uplink = new Thread(this);
             threadArgs.put(uplink, new Object[]{in, mark, new Integer(DATA), new Integer(CMD), new Integer(IP), new Integer(PORT), new Integer(UDPFRAG), new Integer(UDPMAXSIZE), new Integer(BLV_L_OFFSET)});
             uplink.setDaemon(true);
             uplink.start();
+
+            Object[] readyFrame = new Object[40];
+            readyFrame[STATUS] = "OK";
+            writeStreamFrame(out, readyFrame, new Integer(BLV_L_OFFSET), (String)responseSettings[4], ((Integer)responseSettings[5]).intValue());
 
             long lastHeartbeat = System.currentTimeMillis();
             long heartbeatInterval = 5000L;
             while (true) {
                 Object[] frameInfo = new Object[40];
-                boolean closeAfterWrite = fillDownlinkFrame(frameInfo, mark, DATA, CMD, STATUS, ERROR, IP, PORT, UDPFRAG, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE, UDPMAXSIZE);
+                boolean closeAfterWrite = fillDownlinkFrame(frameInfo, mark, channel, DATA, CMD, STATUS, ERROR, IP, PORT, UDPFRAG, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE, UDPMAXSIZE);
                 if ("HEARTBEAT".equals(frameInfo[CMD]) && System.currentTimeMillis() - lastHeartbeat < heartbeatInterval) {
                     Thread.sleep(50);
                     continue;
@@ -460,13 +703,13 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
                 Thread.sleep(50);
             }
         } finally {
-            closeSession(mark);
+            cleanupFullDuplex(mark, channel, uplink);
         }
     }
 
     public Object[][] udpFragmentPayload(byte[] data, int UDPFRAGSIZE) {
-        if (UDPFRAGSIZE <= 0) {
-            return new Object[0][];
+        if (UDPFRAGSIZE < MIN_UDP_FRAGMENT_SIZE) {
+            UDPFRAGSIZE = MIN_UDP_FRAGMENT_SIZE;
         }
         if (data.length <= UDPFRAGSIZE) {
             return new Object[][]{new Object[]{null, data}};
@@ -490,6 +733,15 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
     }
 
     public byte[] udpReassembleFragment(java.util.Map<Integer, Object[]> buffers, byte[] data, byte[] meta, int UDPMAXSIZE) {
+        long now = System.currentTimeMillis();
+        java.util.Iterator<java.util.Map.Entry<Integer, Object[]>> iterator = buffers.entrySet().iterator();
+        while (iterator.hasNext()) {
+            java.util.Map.Entry<Integer, Object[]> mapEntry = iterator.next();
+            Object[] stored = mapEntry.getValue();
+            if (stored.length > 3 && now - ((Long) stored[3]).longValue() > UDP_REASSEMBLY_TTL_MS) {
+                iterator.remove();
+            }
+        }
         if (meta == null || meta.length == 0) {
             return data;
         }
@@ -501,12 +753,18 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
         int index = header.getShort() & 0xffff;
         int count = header.getShort() & 0xffff;
         int total = header.getInt();
-        if (count < 1 || index >= count || total > UDPMAXSIZE) {
+        if (count < 1 || count > MAX_UDP_REASSEMBLY_FRAGMENTS || index >= count || total < 0 || total > UDPMAXSIZE || data.length > total || data.length > UDPMAXSIZE) {
+            return null;
+        }
+        if (count > 1 && data.length == 0) {
             return null;
         }
         Object[] entry = buffers.get(id);
         if (entry == null) {
-            entry = new Object[]{new Integer(count), new Integer(total), new java.util.HashMap<Integer, byte[]>()};
+            if (buffers.size() >= MAX_UDP_REASSEMBLY_SETS) {
+                return null;
+            }
+            entry = new Object[]{new Integer(count), new Integer(total), new java.util.HashMap<Integer, byte[]>(), new Long(now), new Integer(0)};
             buffers.put(id, entry);
         }
         int entryCount = ((Integer) entry[0]).intValue();
@@ -516,6 +774,17 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
             buffers.remove(id);
             return null;
         }
+        byte[] old = chunks.get(index);
+        int entrySize = ((Integer) entry[4]).intValue();
+        if (old != null) {
+            entrySize -= old.length;
+        }
+        entrySize += data.length;
+        if (entrySize > total || entrySize > UDPMAXSIZE) {
+            buffers.remove(id);
+            return null;
+        }
+        entry[4] = new Integer(entrySize);
         chunks.put(index, data);
         if (chunks.size() != count) {
             return null;
@@ -563,6 +832,9 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
             int UDPFRAGSIZE   = (Integer) args[13];
             int UDPMAXSIZE    = (Integer) args[14];
             int UDP_IDLE_TIMEOUT = (Integer) args[15];
+            int TCP_IDLE_TIMEOUT = (Integer) args[16];
+            int MAX_SERVER_SESSIONS = (Integer) args[17];
+            maybeCleanupExpiredSessions(System.currentTimeMillis(), TCP_IDLE_TIMEOUT * 1000L);
 
             int DATA          = 1;
             int CMD           = 2;
@@ -725,6 +997,7 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
             String cmd = (String) info[CMD];
             if (cmd != null) {
                 String mark = (String) info[MARK];
+                touchSession(mark);
                 if (cmd.compareTo("CAPS") == 0) {
                     rinfo[STATUS] = "OK";
                     rinfo[MODES] = "classic,half,full";
@@ -741,94 +1014,135 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
                         rinfo[ERROR] = "Session is closed";
                     }
                 } else if (cmd.compareTo("CONNECT") == 0) {
-                    try {
-                        Object[] sessionSettings = settingsFromInfo(info, READBUFOPT, MAXREADOPT, UDPFRAGOPT, HALFCLOSEOPT, SERVERCOMPOPT, SERVERLIMITOPT, UDPTIMEOUTOPT, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
-                        String target = (String) info[IP];
-                        int port = Integer.parseInt((String) info[PORT]);
-                        SocketChannel socketChannel = SocketChannel.open();
-                        socketChannel.socket().connect(new InetSocketAddress(target, port), 3000); // set timeout 3 seconds, default 120 seconds
-                        socketChannel.configureBlocking(false);
-                        settings.put(mark, sessionSettings);
-                        sessions.put(mark, socketChannel);
-                        remoteWriteClosed.put(mark, Boolean.FALSE);
-                        remoteWriteNotified.remove(mark);
-                        rinfo[STATUS] = "OK";
-                    } catch (Exception e) {
+                    Object reservation = prepareSession(mark, MAX_SERVER_SESSIONS);
+                    if (reservation == null) {
                         rinfo[STATUS] = "FAIL";
-                        rinfo[ERROR] = e.toString();
+                        rinfo[ERROR] = sessionMarkInUse(mark) ? "Session mark already in use" : "Roger server session limit reached";
+                    } else {
+                        SocketChannel pendingSocketChannel = null;
+                        try {
+                            Object[] sessionSettings = settingsFromInfo(info, READBUFOPT, MAXREADOPT, UDPFRAGOPT, HALFCLOSEOPT, SERVERCOMPOPT, SERVERLIMITOPT, UDPTIMEOUTOPT, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
+                            String target = (String) info[IP];
+                            int port = Integer.parseInt((String) info[PORT]);
+                            pendingSocketChannel = openConnectedSocketChannel(target, port, 3000);
+                            if (!commitSession(mark, reservation, pendingSocketChannel, sessionSettings)) {
+                                throw new IllegalStateException("Session setup cancelled");
+                            }
+                            rinfo[STATUS] = "OK";
+                        } catch (Exception e) {
+                            if (pendingSocketChannel != null) {
+                                closeSessionIfCurrent(mark, pendingSocketChannel);
+                            }
+                            cancelSessionReservation(mark, reservation);
+                            rinfo[STATUS] = "FAIL";
+                            rinfo[ERROR] = e.toString();
+                        }
                     }
                 } else if (cmd.compareTo("BIND") == 0) {
-                    try {
-                        Object[] sessionSettings = settingsFromInfo(info, READBUFOPT, MAXREADOPT, UDPFRAGOPT, HALFCLOSEOPT, SERVERCOMPOPT, SERVERLIMITOPT, UDPTIMEOUTOPT, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
-                        String bndAddr = (String) info[IP];
-                        String bndPort = (String) info[PORT];
-                        ServerSocketChannel serverChannel = ServerSocketChannel.open();
-                        serverChannel.configureBlocking(false);
-                        serverChannel.bind(new InetSocketAddress(bndAddr, Integer.parseInt(bndPort)));
-                        InetSocketAddress localAddress = (InetSocketAddress)serverChannel.getLocalAddress();
-                        rinfo[STATUS] = "OK";
-                        rinfo[IP] = localAddress.getAddress().getHostAddress();
-                        rinfo[PORT] = String.valueOf(localAddress.getPort());
-                        settings.put(mark, sessionSettings);
-                        sessions.put(mark, serverChannel);
-                        new Thread(() -> {
-                            try {
-                                while (true) {
-                                    if (sessions.get(mark) != serverChannel) {
+                    Object reservation = prepareSession(mark, MAX_SERVER_SESSIONS);
+                    if (reservation == null) {
+                        rinfo[STATUS] = "FAIL";
+                        rinfo[ERROR] = sessionMarkInUse(mark) ? "Session mark already in use" : "Roger server session limit reached";
+                    } else {
+                        ServerSocketChannel pendingServerChannel = null;
+                        try {
+                            Object[] sessionSettings = settingsFromInfo(info, READBUFOPT, MAXREADOPT, UDPFRAGOPT, HALFCLOSEOPT, SERVERCOMPOPT, SERVERLIMITOPT, UDPTIMEOUTOPT, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
+                            String bndAddr = (String) info[IP];
+                            String bndPort = (String) info[PORT];
+                            pendingServerChannel = ServerSocketChannel.open();
+                            pendingServerChannel.configureBlocking(false);
+                            pendingServerChannel.bind(new InetSocketAddress(bndAddr, Integer.parseInt(bndPort)));
+                            final ServerSocketChannel serverChannel = pendingServerChannel;
+                            InetSocketAddress localAddress = (InetSocketAddress)serverChannel.getLocalAddress();
+                            rinfo[STATUS] = "OK";
+                            rinfo[IP] = localAddress.getAddress().getHostAddress();
+                            rinfo[PORT] = String.valueOf(localAddress.getPort());
+                            if (!commitSession(mark, reservation, serverChannel, sessionSettings)) {
+                                throw new IllegalStateException("Session setup cancelled");
+                            }
+                            new Thread(() -> {
+                                try {
+                                    while (true) {
+                                        if (sessions.get(mark) != serverChannel) {
+                                            return;
+                                        }
+                                        SocketChannel clientChannel = serverChannel.accept();
+                                        if (clientChannel == null) {
+                                            try { Thread.sleep(200); } catch (InterruptedException ie) { return; }
+                                            continue;
+                                        }
+                                        clientChannel.configureBlocking(false);
+                                        if (sessions.replace(mark, serverChannel, clientChannel)) {
+                                            touchSession(mark);
+                                            remoteWriteClosed.put(mark, Boolean.FALSE);
+                                            remoteWriteNotified.remove(mark);
+                                        } else {
+                                            try { clientChannel.close(); } catch (Exception ignored) {}
+                                        }
+                                        serverChannel.close();
                                         return;
                                     }
-                                    SocketChannel clientChannel = serverChannel.accept();
-                                    if (clientChannel == null) {
-                                        try { Thread.sleep(200); } catch (InterruptedException ie) { return; }
-                                        continue;
-                                    }
-                                    clientChannel.configureBlocking(false);
-                                    if (sessions.replace(mark, serverChannel, clientChannel)) {
-                                        remoteWriteClosed.put(mark, Boolean.FALSE);
-                                        remoteWriteNotified.remove(mark);
+                                } catch (Exception e) {
+                                } finally {
+                                    if (sessions.get(mark) == serverChannel) {
+                                        closeSessionIfCurrent(mark, serverChannel);
                                     } else {
-                                        try { clientChannel.close(); } catch (Exception ignored) {}
+                                        try { serverChannel.close(); } catch (Exception ignored) {}
                                     }
-                                    serverChannel.close();
-                                    return;
                                 }
-                            } catch (Exception e) {
-                            } finally {
-                                try { serverChannel.close(); } catch (Exception e) {}
+                            }).start();
+                            pendingServerChannel = null;
+                        } catch (Exception e) {
+                            if (pendingServerChannel != null) {
+                                closeSessionIfCurrent(mark, pendingServerChannel);
                             }
-                        }).start();
-                    } catch (Exception e) {
-                        rinfo[STATUS] = "FAIL";
-                        rinfo[ERROR] = e.toString();
+                            cancelSessionReservation(mark, reservation);
+                            rinfo[STATUS] = "FAIL";
+                            rinfo[ERROR] = e.toString();
+                        }
                     }
                 } else if (cmd.compareTo("UDP") == 0) {
-                    try {
-                        Object[] sessionSettings = settingsFromInfo(info, READBUFOPT, MAXREADOPT, UDPFRAGOPT, HALFCLOSEOPT, SERVERCOMPOPT, SERVERLIMITOPT, UDPTIMEOUTOPT, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
-                        String target = (String) info[IP];
-                        int port = Integer.parseInt((String) info[PORT]);
-                        DatagramChannel datagramChannel = DatagramChannel.open();    
-                        datagramChannel.configureBlocking(false);
-                        datagramChannel.bind(new InetSocketAddress(target, port));
-                        java.util.Map<String, Object> udpSession = new java.util.HashMap<String, Object>();
-                        udpSession.put("channel", datagramChannel);
-                        udpSession.put("in", new java.util.HashMap<Integer, Object[]>());
-                        udpSession.put("out", new java.util.LinkedList<Object[]>());
-                        udpSession.put("settings", sessionSettings);
-                        udpSession.put("lastActivity", new Long(System.currentTimeMillis()));
-                        settings.put(mark, sessionSettings);
-                        sessions.put(mark, udpSession);
-                        rinfo[STATUS] = "OK";
-                        rinfo[IP] = datagramChannel.socket().getLocalAddress().getHostAddress();
-                        rinfo[PORT] = Integer.toString(datagramChannel.socket().getLocalPort());
-                    } catch (Exception e) {
+                    Object reservation = prepareSession(mark, MAX_SERVER_SESSIONS);
+                    if (reservation == null) {
                         rinfo[STATUS] = "FAIL";
-                        rinfo[ERROR] = e.toString();
+                        rinfo[ERROR] = sessionMarkInUse(mark) ? "Session mark already in use" : "Roger server session limit reached";
+                    } else {
+                        DatagramChannel pendingDatagramChannel = null;
+                        try {
+                            Object[] sessionSettings = settingsFromInfo(info, READBUFOPT, MAXREADOPT, UDPFRAGOPT, HALFCLOSEOPT, SERVERCOMPOPT, SERVERLIMITOPT, UDPTIMEOUTOPT, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
+                            String target = (String) info[IP];
+                            int port = Integer.parseInt((String) info[PORT]);
+                            pendingDatagramChannel = openBoundDatagramChannel(target, port);
+                            pendingDatagramChannel.configureBlocking(false);
+                            DatagramChannel datagramChannel = pendingDatagramChannel;
+                            java.util.Map<String, Object> udpSession = new java.util.HashMap<String, Object>();
+                            udpSession.put("channel", datagramChannel);
+                            udpSession.put("in", new java.util.HashMap<Integer, Object[]>());
+                            udpSession.put("out", new java.util.LinkedList<Object[]>());
+                            udpSession.put("settings", sessionSettings);
+                            udpSession.put("lastActivity", new Long(System.currentTimeMillis()));
+                            if (!commitSession(mark, reservation, udpSession, sessionSettings)) {
+                                throw new IllegalStateException("Session setup cancelled");
+                            }
+                            pendingDatagramChannel = null;
+                            rinfo[STATUS] = "OK";
+                            rinfo[IP] = datagramChannel.socket().getLocalAddress().getHostAddress();
+                            rinfo[PORT] = Integer.toString(datagramChannel.socket().getLocalPort());
+                        } catch (Exception e) {
+                            if (pendingDatagramChannel != null) {
+                                try { pendingDatagramChannel.close(); } catch (Exception ignored) {}
+                            }
+                            cancelSessionReservation(mark, reservation);
+                            rinfo[STATUS] = "FAIL";
+                            rinfo[ERROR] = e.toString();
+                        }
                     }
                 } else if (cmd.compareTo("CHECK") == 0) {
                     rinfo[STATUS] = "OK";
+                    Object checkSession = sessions.get(mark);
                     try {
-                        if (sessions.get(mark) instanceof SocketChannel) {
-                            SocketChannel channel = (SocketChannel) sessions.get(mark);
+                        if (checkSession instanceof SocketChannel) {
+                            SocketChannel channel = (SocketChannel) checkSession;
                             Socket socket = channel.socket();
                             rinfo[IP] = socket.getInetAddress().getHostAddress();
                             rinfo[PORT] = Integer.toString(socket.getPort());
@@ -836,59 +1150,37 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
                     } catch (Exception e) {
                         rinfo[STATUS] = "FAIL";
                         rinfo[ERROR] = e.toString();
+                        closeSessionIfCurrent(mark, checkSession);
                     }
 
                 } else if (cmd.compareTo("DISCONNECT") == 0) {
-                    Object sessionObject = sessions.get(mark);
-                    try{
-                        if (sessionObject instanceof java.util.Map) {
-                            Object channel = ((java.util.Map)sessionObject).get("channel");
-                            if (channel instanceof Channel) {
-                                ((Channel)channel).close();
-                            }
-                        } else if (sessionObject instanceof Channel) {
-                            ((Channel)sessionObject).close();
-                        }
-                    } catch (Exception e) {
-                    }
-                    sessions.remove(mark);
-                    settings.remove(mark);
-                    remoteWriteClosed.remove(mark);
-                    remoteWriteNotified.remove(mark);
+                    closeSession(mark);
                     rinfo[STATUS] = "OK";
                 } else if (cmd.compareTo("SHUT_WR") == 0) {
-                    Object[] sessionSettings = getSettings(mark, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
-                    boolean halfCloseMode = ((Boolean)sessionSettings[3]).booleanValue();
-                    if (!halfCloseMode) {
-                        rinfo[STATUS] = "FAIL";
-                        rinfo[ERROR] = "Half-close mode is disabled";
-                        out.write(b64en(blv_encode(rinfo, BLV_L_OFFSET, (String)sessionSettings[4], ((Integer)sessionSettings[5]).intValue())));
-                        out.flush();
-                        out.close();
-                        return false;
-                    }
                     Object channel = sessions.get(mark);
                     if (channel instanceof SocketChannel) {
                         SocketChannel socketChannel = (SocketChannel)channel;
                         try {
-                            socketChannel.socket().shutdownOutput();
+                            shutdownTcpWrite(socketChannel);
                             rinfo[STATUS] = "OK";
                         } catch (Exception e) {
                             rinfo[STATUS] = "FAIL";
                             rinfo[ERROR] = e.toString();
+                            closeSessionIfCurrent(mark, channel);
                         }
                     } else {
                         rinfo[STATUS] = "FAIL";
                         rinfo[ERROR] = "Unsupported channel type";
                     }
                 } else if (cmd.compareTo("DOWNLINK") == 0) {
+                    Object downlinkSession = sessions.get(mark);
                     Object[] responseSettings = getSettings(mark, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
                     try {
                         long lastHeartbeat = System.currentTimeMillis();
                         long heartbeatInterval = 5000L;
                         while (true) {
                             Object[] frameInfo = new Object[40];
-                            boolean closeAfterWrite = fillDownlinkFrame(frameInfo, mark, DATA, CMD, STATUS, ERROR, IP, PORT, UDPFRAG, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE, UDPMAXSIZE);
+                            boolean closeAfterWrite = fillDownlinkFrame(frameInfo, mark, downlinkSession, DATA, CMD, STATUS, ERROR, IP, PORT, UDPFRAG, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE, UDPMAXSIZE);
                             if ("HEARTBEAT".equals(frameInfo[CMD]) && System.currentTimeMillis() - lastHeartbeat < heartbeatInterval) {
                                 Thread.sleep(50);
                                 continue;
@@ -903,12 +1195,17 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
                             Thread.sleep(50);
                         }
                     } catch (Exception e) {
-                        Object[] frameInfo = new Object[40];
-                        frameInfo[STATUS] = "FAIL";
-                        frameInfo[ERROR] = e.toString();
-                        writeStreamFrame(out, frameInfo, BLV_L_OFFSET, (String)responseSettings[4], ((Integer)responseSettings[5]).intValue());
+                        try {
+                            Object[] frameInfo = new Object[40];
+                            frameInfo[STATUS] = "FAIL";
+                            frameInfo[ERROR] = e.toString();
+                            writeStreamFrame(out, frameInfo, BLV_L_OFFSET, (String)responseSettings[4], ((Integer)responseSettings[5]).intValue());
+                        } catch (Exception ignored) {
+                        }
+                    } finally {
+                        closeSessionIfCurrent(mark, downlinkSession);
+                        try { out.close(); } catch (Exception ignored) {}
                     }
-                    out.close();
                     return false;
                 } else if (cmd.compareTo("READ") == 0){
                     Object channel = sessions.get(mark);
@@ -955,21 +1252,23 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
                                 } else {
                                     rinfo[STATUS] = "FAIL";
                                     rinfo[ERROR] = "Session is closed";
+                                    closeSessionIfCurrent(mark, channel);
                                 }
-                            }   
+                            }
                         } catch (Exception e) {
                             rinfo[STATUS] = "FAIL";
                             rinfo[ERROR] = e.toString();
-                        } 
-                    } else if (sessions.get(mark) instanceof java.util.Map) {
-                        java.util.Map udpSession = (java.util.Map)sessions.get(mark);
+                            closeSessionIfCurrent(mark, channel);
+                        }
+                    } else if (channel instanceof java.util.Map) {
+                        java.util.Map udpSession = (java.util.Map)channel;
                         DatagramChannel datagramChannel = (DatagramChannel)udpSession.get("channel");
                         java.util.LinkedList udpOut = (java.util.LinkedList)udpSession.get("out");
+                        synchronized (udpSession) {
                         try {
                             Long lastActivity = (Long)udpSession.get("lastActivity");
                             if (lastActivity != null && System.currentTimeMillis() - lastActivity.longValue() > sessionUdpTimeout * 1000L) {
-                                datagramChannel.close();
-                                sessions.remove(mark);
+                                closeSessionIfCurrent(mark, channel);
                                 rinfo[STATUS] = "FAIL";
                                 rinfo[ERROR] = "Session is closed";
                                 Object[] responseSettings = getSettings(mark, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
@@ -1020,10 +1319,13 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
                         } catch (Exception e) {
                             rinfo[STATUS] = "FAIL";
                             rinfo[ERROR] = e.toString();
+                            closeSessionIfCurrent(mark, channel);
+                        }
                         }
                     } else {
                         rinfo[STATUS] = "FAIL";
                         rinfo[ERROR] = "Unknown channel type";
+                        closeSessionIfCurrent(mark, channel);
                     }
 
                 } else if (cmd.compareTo("FORWARD") == 0){
@@ -1032,22 +1334,18 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
                         SocketChannel socketChannel = (SocketChannel)channel;
                         try {
                             byte[] writeData = (byte[]) info[DATA];
-                            ByteBuffer buf = ByteBuffer.allocate(writeData.length);
-                            buf.put(writeData);
-                            buf.flip();
-
-                            while(buf.hasRemaining())
-                                socketChannel.write(buf);
+                            writeTcpData(socketChannel, writeData);
 
                             rinfo[STATUS] = "OK";
 
                         } catch (Exception e) {
                             rinfo[STATUS] = "FAIL";
                             rinfo[ERROR] = e.toString();
-                            socketChannel.socket().close();
+                            closeSessionIfCurrent(mark, channel);
                         }
-                    } else if (sessions.get(mark) instanceof java.util.Map) {
-                        java.util.Map udpSession = (java.util.Map)sessions.get(mark);
+                    } else if (channel instanceof java.util.Map) {
+                        java.util.Map udpSession = (java.util.Map)channel;
+                        synchronized (udpSession) {
                         DatagramChannel datagramChannel = (DatagramChannel)udpSession.get("channel");
                         try {
                             String target = (String) info[IP];
@@ -1064,23 +1362,21 @@ public class roger implements HostnameVerifier, X509TrustManager, Runnable {
                                 out.close();
                                 return false;
                             }
-                            ByteBuffer buf = ByteBuffer.allocate(writeData.length);
-                            buf.put(writeData);
-                            buf.flip();
-
-                            while(buf.hasRemaining())
-                                datagramChannel.send(buf, address);
+                            ByteBuffer buf = ByteBuffer.wrap(writeData);
+                            writeAll(datagramChannel, buf, address);
 
                             rinfo[STATUS] = "OK";
 
                         } catch (Exception e) {
                             rinfo[STATUS] = "FAIL";
                             rinfo[ERROR] = e.toString();
-                            datagramChannel.socket().close();
+                            closeSessionIfCurrent(mark, channel);
+                        }
                         }
                     } else {
                         rinfo[STATUS] = "FAIL";
                         rinfo[ERROR] = "Unknown channel type";
+                        closeSessionIfCurrent(mark, channel);
                     }
                 } else {
                     rinfo[STATUS] = "FAIL";

@@ -14,6 +14,11 @@ import (
 	"time"
 )
 
+var (
+	tcpDrainTimeout        = 5 * time.Second
+	fullDuplexSetupTimeout = 10 * time.Second
+)
+
 func (c *client) handleLocal(conn net.Conn) {
 	s := &session{
 		client:       c,
@@ -67,6 +72,7 @@ func (c *client) handleLocal(conn net.Conn) {
 		go s.classicReader()
 	}
 	s.writer()
+	s.waitClosed()
 }
 
 func (s *session) handleFixedTarget() error {
@@ -78,18 +84,22 @@ func (s *session) handleFixedTarget() error {
 	if err != nil {
 		return err
 	}
+	host, err = s.client.resolveTargetHost(host)
+	if err != nil {
+		return err
+	}
 	s.cmd, s.target, s.port = "CONNECT", host, port
 	return s.setupRemote()
 }
 
-func (c *client) handleRemoteForward() error {
+func (c *client) prepareRemoteForward() (*session, error) {
 	localHost, localPortText, err := net.SplitHostPort(c.cfg.target)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	localPort, err := strconv.Atoi(localPortText)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	s := &session{
 		client:       c,
@@ -107,24 +117,30 @@ func (c *client) handleRemoteForward() error {
 	}
 	bindIP, bindPort, err := s.setupBind()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	c.logf(1, "[REMOTE FWD] Waiting for peer on %s:%d", bindIP, bindPort)
 	peerIP, peerPort, err := s.waitBindPeer(nil)
 	if err != nil {
 		s.closeNoLocal()
-		return err
+		return nil, err
 	}
 	c.logf(1, "[REMOTE FWD] Peer %s:%d connected, dialing local %s:%d", peerIP, peerPort, localHost, localPort)
 	local, err := net.Dial("tcp", net.JoinHostPort(localHost, strconv.Itoa(localPort)))
 	if err != nil {
 		s.closeNoLocal()
-		return err
+		return nil, err
 	}
 	s.local = local
 	s.target, s.port = peerIP, peerPort
-	s.bridge()
-	return nil
+	return s, nil
+}
+
+func (c *client) startRemoteForwardBridge(bridge func()) {
+	go func() {
+		defer c.releaseConnection()
+		bridge()
+	}()
 }
 
 func (s *session) bridge() {
@@ -146,6 +162,18 @@ func (s *session) bridge() {
 		go s.classicReader()
 	}
 	s.writer()
+	s.waitClosed()
+}
+
+func (s *session) waitClosed() {
+	<-s.closed
+}
+
+func (s *session) readLocal(buf []byte) (int, error) {
+	if s.localReader != nil {
+		return s.localReader.Read(buf)
+	}
+	return s.local.Read(buf)
 }
 
 func (s *session) setupRemote() error {
@@ -161,12 +189,15 @@ func (s *session) setupBind() (string, int, error) {
 	info := s.sessionInfo("BIND")
 	info["IP"] = []byte(s.target)
 	info["PORT"] = []byte(strconv.Itoa(s.port))
+	timeout := time.Duration(0)
 	if s.isAsyncSetup() {
-		_ = s.setupRequest(info)
-		return s.target, s.port, nil
+		timeout = s.client.cfg.phpConnectTimeout
 	}
-	rinfo, err := s.request(info, 0)
+	rinfo, err := s.request(info, timeout)
 	if err != nil {
+		if s.isAsyncSetup() && s.port != 0 {
+			return s.target, s.port, nil
+		}
 		return "", 0, err
 	}
 	if string(rinfo["STATUS"]) != "OK" {
@@ -186,15 +217,17 @@ func (s *session) setupUDP() error {
 		return err
 	}
 	bindIP := net.IPv4(127, 0, 0, 1)
+	bindZone := ""
 	if localTCP, ok := s.local.LocalAddr().(*net.TCPAddr); ok {
-		if ip := localTCP.IP.To4(); ip != nil && !ip.IsUnspecified() {
+		if ip := localTCP.IP; ip != nil && !ip.IsUnspecified() {
 			bindIP = append(net.IP(nil), ip...)
+			bindZone = localTCP.Zone
 		}
 	}
 	if peerTCP, ok := s.local.RemoteAddr().(*net.TCPAddr); ok {
 		s.udpControlIP = append(net.IP(nil), peerTCP.IP...)
 	}
-	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: bindIP, Port: 0})
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: bindIP, Port: 0, Zone: bindZone})
 	if err != nil {
 		return err
 	}
@@ -329,7 +362,7 @@ func (s *session) writer() {
 		if len(buf) != s.currentReadBuf() {
 			buf = make([]byte, s.currentReadBuf())
 		}
-		n, err := s.local.Read(buf)
+		n, err := s.readLocal(buf)
 		if n > 0 {
 			data := append([]byte(nil), buf[:n]...)
 			info := map[string][]byte{"CMD": []byte("FORWARD"), "MARK": []byte(s.mark), "DATA": data}
@@ -343,10 +376,16 @@ func (s *session) writer() {
 			s.logf(2, "[%s:%d] [%s] No.%d >>>> [%d byte]", s.target, s.port, s.mark, s.requestCount, len(data))
 		}
 		if err != nil {
-			if s.client.cfg.halfClose && s.cmd != "UDP" {
+			if s.cmd != "UDP" {
 				localEOF = s.shutdownRemoteWrite() == nil
 				s.closeIfHalfComplete()
-				return
+				if localEOF {
+					select {
+					case <-s.closed:
+					case <-time.After(tcpDrainTimeout):
+						s.close()
+					}
+				}
 			}
 			return
 		}
@@ -381,7 +420,9 @@ func (s *session) classicReader() {
 		if remoteEOF {
 			return
 		}
-		if len(rinfo["DATA"]) < 500 {
+		// Back off only after an empty poll. Sleeping after small payloads adds
+		// one full read interval to latency-sensitive traffic such as DNS.
+		if len(rinfo["DATA"]) == 0 {
 			time.Sleep(s.client.cfg.readInterval)
 		}
 	}
@@ -399,14 +440,14 @@ func (s *session) halfDownlinkReader() {
 	info := map[string][]byte{"CMD": []byte("DOWNLINK"), "MARK": []byte(s.mark)}
 	s.client.addRedirect(info)
 	body := s.client.codec.encodeBody(info)
-	req, err := s.client.newRequest(http.MethodPost, s.client.sampleURL(), strings.NewReader(body))
+	req, err := s.client.newRequest(http.MethodPost, s.client.tunnelURL(), strings.NewReader(body))
 	if err != nil {
 		return
 	}
 	ctx, cancel := s.context()
 	defer cancel()
 	req = req.WithContext(ctx)
-	req.Header = cloneHeader(s.client.headers)
+	s.client.applyHeaders(req)
 	if s.client.cfg.httpVersion != "2" {
 		req.Header.Set("Connection", "close")
 	}
@@ -448,6 +489,9 @@ func (s *session) handleDownlinkInfo(rinfo map[string][]byte) bool {
 	remoteWriteClosed := s.client.cfg.halfClose && string(rinfo["CMD"]) == "SHUT_WR"
 	data := rinfo["DATA"]
 	if s.cmd == "UDP" {
+		if len(data) > 0 || len(rinfo["UDPFRAG"]) > 0 {
+			s.touchUDPActivity()
+		}
 		out := s.reassembleUDP(data, rinfo["UDPFRAG"])
 		if out == nil {
 			return true
@@ -482,17 +526,19 @@ func (s *session) handleDownlinkInfo(rinfo map[string][]byte) bool {
 		s.halfMu.Lock()
 		s.remoteEOF = true
 		s.halfMu.Unlock()
-		s.closeIfHalfComplete()
+		if !isStreamingMode(s.activeMode) {
+			s.closeIfHalfComplete()
+		}
 	}
 	return true
 }
 
 func (s *session) shutdownRemoteWrite() error {
-	if !s.client.cfg.halfClose || s.mark == "" {
-		return errors.New("half-close mode is disabled")
+	if s.mark == "" {
+		return errors.New("session is not initialized")
 	}
 	info := map[string][]byte{"CMD": []byte("SHUT_WR"), "MARK": []byte(s.mark)}
-	rinfo, err := s.request(info, 0)
+	rinfo, err := s.request(info, tcpDrainTimeout)
 	if err != nil {
 		return err
 	}
@@ -503,6 +549,15 @@ func (s *session) shutdownRemoteWrite() error {
 	s.localEOF = true
 	s.halfMu.Unlock()
 	return nil
+}
+
+func isStreamingMode(mode string) bool {
+	switch mode {
+	case "full-duplex", "h2", "h3":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *session) closeIfHalfComplete() {
@@ -534,6 +589,18 @@ func (s *session) close() {
 		}
 		if s.mark != "" {
 			_, _ = s.client.request(map[string][]byte{"CMD": []byte("DISCONNECT"), "MARK": []byte(s.mark)}, 5*time.Second)
+		}
+	})
+}
+
+func (s *session) closeLocalOnly() {
+	s.closeOnce.Do(func() {
+		close(s.closed)
+		if s.local != nil {
+			_ = s.local.Close()
+		}
+		if s.udpConn != nil {
+			_ = s.udpConn.Close()
 		}
 	})
 }

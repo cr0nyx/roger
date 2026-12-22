@@ -3,10 +3,25 @@ package main
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
 )
+
+const maxHTTPResponseSize = 4 * 1024 * 1024
+
+func readLimited(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("response body exceeds limit: %d bytes", limit)
+	}
+	return data, nil
+}
 
 func randBytes(n int) []byte {
 	b := make([]byte, n)
@@ -46,12 +61,41 @@ func containsMode(modes []string, want string) bool {
 	return false
 }
 
-func parseIPv4(host string, fallback net.IP) net.IP {
-	ip := net.ParseIP(host)
-	if ip4 := ip.To4(); ip4 != nil {
-		return ip4
+func parseIP(host string, fallback net.IP) net.IP {
+	host = strings.TrimSpace(host)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip
 	}
 	return fallback
+}
+
+func (c *client) resolveTargetHost(host string) (string, error) {
+	if c == nil || c.cfg == nil || !c.cfg.localDNS {
+		return host, nil
+	}
+	if net.ParseIP(host) != nil {
+		return host, nil
+	}
+	if zone := strings.LastIndexByte(host, '%'); zone > 0 && net.ParseIP(host[:zone]) != nil {
+		return host, nil
+	}
+	lookup := net.LookupIP
+	if c.lookupIP != nil {
+		lookup = c.lookupIP
+	}
+	ips, err := lookup(host)
+	if err != nil {
+		return "", fmt.Errorf("local DNS lookup for %q failed: %w", host, err)
+	}
+	for _, ip := range ips {
+		if ip != nil {
+			return ip.String(), nil
+		}
+	}
+	return "", fmt.Errorf("local DNS lookup for %q returned no addresses", host)
 }
 
 func isBlacklisted(host string, rules []string) bool {

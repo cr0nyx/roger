@@ -34,6 +34,8 @@ func runGenerate(args []string) error {
 			{[]string{"--max-read-size"}, "remote max read size in KB", cfg.maxReadSize},
 			{[]string{"--udp-frag-size"}, "UDP fragment size in bytes", cfg.udpFragSize},
 			{[]string{"--udp-max-size"}, "UDP reassembly max size in KB", cfg.udpMaxSize},
+			{[]string{"--tcp-idle-timeout"}, "abandoned TCP/BIND session timeout in seconds", cfg.tcpIdleTimeout},
+			{[]string{"--max-server-sessions"}, "maximum concurrent server-side sessions", cfg.maxServerSessions},
 		})
 	}
 	fs.StringVar(&configPath, "config", configPath, "load options from YAML config file")
@@ -51,20 +53,25 @@ func runGenerate(args []string) error {
 	fs.IntVar(&cfg.maxReadSize, "max-read-size", cfg.maxReadSize, "remote max read size in KB")
 	fs.IntVar(&cfg.udpFragSize, "udp-frag-size", cfg.udpFragSize, "UDP fragment size in bytes")
 	fs.IntVar(&cfg.udpMaxSize, "udp-max-size", cfg.udpMaxSize, "UDP reassembly max size in KB")
+	fs.IntVar(&cfg.tcpIdleTimeout, "tcp-idle-timeout", cfg.tcpIdleTimeout, "abandoned TCP/BIND session timeout in seconds")
+	fs.IntVar(&cfg.maxServerSessions, "max-server-sessions", cfg.maxServerSessions, "maximum concurrent server-side sessions")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if cfg.key == "" {
 		return errors.New("required: generate -k KEY")
 	}
-	if cfg.udpFragSize <= 0 {
-		return errors.New("--udp-frag-size must be greater than zero")
+	if err := validateGenerateSizes(cfg); err != nil {
+		return err
+	}
+	if cfg.tcpIdleTimeout <= 0 {
+		return errors.New("--tcp-idle-timeout must be greater than zero")
+	}
+	if cfg.maxServerSessions <= 0 {
+		return errors.New("--max-server-sessions must be greater than zero")
 	}
 	cfg.maxReadSize *= 1024
 	cfg.udpMaxSize *= 1024
-	if cfg.udpMaxSize < cfg.udpFragSize {
-		return errors.New("--udp-max-size must be greater than or equal to --udp-frag-size")
-	}
 
 	genRuntimeCfg := &config{
 		key:                cfg.key,
@@ -118,7 +125,7 @@ func runGenerate(args []string) error {
 	if err := os.MkdirAll(cfg.outDir, 0755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(cfg.outDir, "key.txt"), []byte(cfg.key), 0644); err != nil {
+	if err := writeGeneratedKey(filepath.Join(cfg.outDir, "key.txt"), cfg.key); err != nil {
 		return err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
@@ -144,6 +151,8 @@ func runGenerate(args []string) error {
 			"UDPFRAGSIZE":          strconv.Itoa(cfg.udpFragSize),
 			"UDPMAXSIZE":           strconv.Itoa(cfg.udpMaxSize),
 			"UDP_IDLE_TIMEOUT":     "30",
+			"TCP_IDLE_TIMEOUT":     strconv.Itoa(cfg.tcpIdleTimeout),
+			"MAX_SERVER_SESSIONS":  strconv.Itoa(cfg.maxServerSessions),
 			"HALF_CLOSE_MODE":      "false",
 			"USE_REQUEST_TEMPLATE": strconv.Itoa(useRequestTemplate),
 			"START_INDEX":          strconv.Itoa(requestTemplateStart),
@@ -163,14 +172,63 @@ func runGenerate(args []string) error {
 	return nil
 }
 
+func writeGeneratedKey(path, key string) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	if err := file.Chmod(0600); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if _, err := file.WriteString(key); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
+}
+
+func validateGenerateSizes(cfg *generateConfig) error {
+	maxReadSizeKB := maxConfiguredReadSize / 1024
+	maxUDPSizeKB := maxConfiguredUDPSize / 1024
+	switch {
+	case cfg.readBuf <= 0:
+		return errors.New("--read-buff must be greater than zero")
+	case cfg.readBuf > maxConfiguredReadBuffer:
+		return fmt.Errorf("--read-buff must not exceed %d bytes", maxConfiguredReadBuffer)
+	case cfg.maxReadSize <= 0:
+		return errors.New("--max-read-size must be greater than zero")
+	case cfg.maxReadSize > maxReadSizeKB:
+		return fmt.Errorf("--max-read-size must not exceed %d KB", maxReadSizeKB)
+	case cfg.readBuf > cfg.maxReadSize*1024:
+		return errors.New("--read-buff must not exceed --max-read-size")
+	case cfg.udpFragSize <= 0:
+		return errors.New("--udp-frag-size must be greater than zero")
+	case cfg.udpFragSize < minConfiguredUDPFragment:
+		return fmt.Errorf("--udp-frag-size must be at least %d bytes to keep a maximum UDP datagram within %d fragments", minConfiguredUDPFragment, maxConfiguredUDPFragments)
+	case cfg.udpFragSize > maxConfiguredUDPFragment:
+		return fmt.Errorf("--udp-frag-size must not exceed %d bytes", maxConfiguredUDPFragment)
+	case cfg.udpMaxSize <= 0:
+		return errors.New("--udp-max-size must be greater than zero")
+	case cfg.udpMaxSize > maxUDPSizeKB:
+		return fmt.Errorf("--udp-max-size must not exceed %d KB", maxUDPSizeKB)
+	case cfg.udpFragSize > cfg.udpMaxSize*1024:
+		return errors.New("--udp-max-size must be greater than or equal to --udp-frag-size")
+	default:
+		return nil
+	}
+}
+
 func defaultGenerateConfig() *generateConfig {
 	return &generateConfig{
-		outDir:      "tunnels",
-		httpCode:    200,
-		readBuf:     513,
-		maxReadSize: 512,
-		udpFragSize: 1200,
-		udpMaxSize:  256,
+		outDir:            "tunnels",
+		httpCode:          200,
+		readBuf:           513,
+		maxReadSize:       512,
+		udpFragSize:       1200,
+		udpMaxSize:        256,
+		tcpIdleTimeout:    300,
+		maxServerSessions: 256,
 	}
 }
 
@@ -181,7 +239,7 @@ func applyGenerateConfigFile(cfg *generateConfig, path string) error {
 	}
 	current := ""
 	for _, rawLine := range strings.Split(string(data), "\n") {
-		line := strings.SplitN(rawLine, "#", 2)[0]
+		line := stripConfigComment(rawLine)
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
@@ -224,6 +282,10 @@ func applyGenerateConfigValue(cfg *generateConfig, key, value string) {
 		cfg.udpFragSize = atoiDefault(value, cfg.udpFragSize)
 	case "udp_max_size":
 		cfg.udpMaxSize = atoiDefault(value, cfg.udpMaxSize)
+	case "tcp_idle_timeout":
+		cfg.tcpIdleTimeout = atoiDefault(value, cfg.tcpIdleTimeout)
+	case "max_server_sessions":
+		cfg.maxServerSessions = atoiDefault(value, cfg.maxServerSessions)
 	}
 }
 

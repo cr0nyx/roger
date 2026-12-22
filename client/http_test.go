@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -32,6 +33,28 @@ func TestRequestTemplateWrappingAndResponseExtraction(t *testing.T) {
 	}
 }
 
+func TestApplyHeadersUsesRequestHostOverride(t *testing.T) {
+	c := &client{cfg: defaultConfig(), headers: http.Header{}}
+	c.headers.Set("Host", "front.example")
+	c.headers.Set("X-Test", "ok")
+	req, err := http.NewRequest(http.MethodPost, "https://10.0.0.10/tunnel", io.Reader(nil))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+
+	c.applyHeaders(req)
+
+	if req.Host != "front.example" {
+		t.Fatalf("request host override = %q", req.Host)
+	}
+	if req.Header.Get("Host") != "" {
+		t.Fatalf("Host must not remain in Header map")
+	}
+	if req.Header.Get("X-Test") != "ok" {
+		t.Fatalf("custom header was not preserved")
+	}
+}
+
 func TestAskRogerHelloExtractionPolicy(t *testing.T) {
 	c := &client{cfg: defaultConfig()}
 	codec, err := newCodec(c.cfg.key, c.cfg)
@@ -54,6 +77,17 @@ func TestAskRogerHelloExtractionPolicy(t *testing.T) {
 	c.cfg.cutRight = 3
 	if got := c.extractResponseBody([]byte("xx" + string(hello) + "yyy")); !bytes.Equal(got, hello) {
 		t.Fatalf("configured offsets should extract hello, got %q", got)
+	}
+}
+
+func TestTunnelURLDoesNotRandomizeAcrossConfiguredGateways(t *testing.T) {
+	c := &client{cfg: defaultConfig()}
+	c.cfg.urls = []string{"https://gateway.example/tunnel", "https://unused.example/tunnel"}
+
+	for i := 0; i < 100; i++ {
+		if got := c.tunnelURL(); got != c.cfg.urls[0] {
+			t.Fatalf("tunnel URL changed between requests: got %q, want %q", got, c.cfg.urls[0])
+		}
 	}
 }
 

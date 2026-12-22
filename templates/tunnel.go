@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"compress/zlib"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -53,17 +55,35 @@ var (
 
 	roger_hello = []byte("Roger says, 'All seems fine'")
 
-	sessions = make(map[string]*session)
-	settings = make(map[string]sessionSettings)
+	sessions          = make(map[string]*session)
+	settings          = make(map[string]sessionSettings)
+	setupReservations = make(map[string]*setupReservation)
 
 	lock sync.Mutex
 )
 
 const (
-	MAX_RAW_DATA_SIZE       = 1024 * 1024
-	MAX_STREAM_FRAME_SIZE   = 2 * 1024 * 1024
-	MAX_HTTP_BODY_SIZE      = 3 * 1024 * 1024
-	MAX_REDIRECT_BODY_SIZE  = 4 * 1024 * 1024
+	MAX_RAW_DATA_SIZE            = 1024 * 1024
+	MAX_STREAM_FRAME_SIZE        = 2 * 1024 * 1024
+	MAX_HTTP_BODY_SIZE           = 3 * 1024 * 1024
+	MAX_REDIRECT_BODY_SIZE       = 4 * 1024 * 1024
+	MAX_READ_BUFFER_SIZE         = 1024 * 1024
+	MAX_READ_SIZE                = 1024 * 1024
+	MAX_UDP_FRAGMENT_SIZE        = 65507
+	MAX_TCP_WRITE_QUEUE_SIZE     = 6 * 1024 * 1024
+	MAX_TCP_WRITE_QUEUE_ITEMS    = 100
+	UDP_REASSEMBLY_TTL           = 30 * time.Second
+	MAX_UDP_REASSEMBLY           = 64
+	MAX_UDP_REASSEMBLY_FRAGMENTS = 4096
+	MIN_UDP_FRAGMENT_SIZE        = (MAX_UDP_FRAGMENT_SIZE + MAX_UDP_REASSEMBLY_FRAGMENTS - 1) / MAX_UDP_REASSEMBLY_FRAGMENTS
+	TCP_SESSION_IDLE_TIME        = TCP_IDLE_TIMEOUT * time.Second
+	MAX_SERVER_SESSION_CAP       = MAX_SERVER_SESSIONS
+	SETUP_RESERVATION_TIMEOUT    = 30 * time.Second
+)
+
+var (
+	errFullDuplexDisconnect = errors.New("full-duplex disconnect")
+	sessionDrainTimeout     = 5 * time.Second
 )
 
 func readLimited(r io.Reader, limit int64) ([]byte, error) {
@@ -115,6 +135,32 @@ func intSetting(info map[int][]byte, key int, fallback int) int {
 	return parsed
 }
 
+func boundedIntSetting(info map[int][]byte, key int, fallback, maximum int) int {
+	value := intSetting(info, key, fallback)
+	if value > maximum {
+		return fallback
+	}
+	return value
+}
+
+func udpFragmentSetting(info map[int][]byte, key int, fallback int) int {
+	value := intSetting(info, key, fallback)
+	if value < MIN_UDP_FRAGMENT_SIZE || value > MAX_UDP_FRAGMENT_SIZE {
+		return fallback
+	}
+	return value
+}
+
+func normalizeSessionSettings(value sessionSettings) sessionSettings {
+	if value.readbuf > value.maxread {
+		value.readbuf = value.maxread
+	}
+	if value.udpfrag > UDPMAXSIZE {
+		value.udpfrag = UDPMAXSIZE
+	}
+	return value
+}
+
 func boolSetting(info map[int][]byte, key int, fallback bool) bool {
 	value := strings.ToLower(strings.TrimSpace(string(info[key])))
 	if value == "" {
@@ -133,16 +179,16 @@ func compressionSetting(info map[int][]byte, key int, fallback string) string {
 
 func settingsFromInfo(info map[int][]byte) sessionSettings {
 	defaults := defaultSettings()
-	return sessionSettings{
-		readbuf:     intSetting(info, READBUFOPT, defaults.readbuf),
-		maxread:     intSetting(info, MAXREADOPT, defaults.maxread),
-		udpfrag:     intSetting(info, UDPFRAGOPT, defaults.udpfrag),
+	return normalizeSessionSettings(sessionSettings{
+		readbuf:     boundedIntSetting(info, READBUFOPT, defaults.readbuf, MAX_READ_BUFFER_SIZE),
+		maxread:     boundedIntSetting(info, MAXREADOPT, defaults.maxread, MAX_READ_SIZE),
+		udpfrag:     udpFragmentSetting(info, UDPFRAGOPT, defaults.udpfrag),
 		halfClose:   boolSetting(info, HALFCLOSEOPT, defaults.halfClose),
 		serverComp:  compressionSetting(info, SERVERCOMPOPT, defaults.serverComp),
-		serverLimit: intSetting(info, SERVERLIMITOPT, defaults.serverLimit),
+		serverLimit: boundedIntSetting(info, SERVERLIMITOPT, defaults.serverLimit, MAX_RAW_DATA_SIZE),
 		udpTimeout:  intSetting(info, UDPTIMEOUTOPT, defaults.udpTimeout),
 		mode:        modeSetting(info, MODEOPT, defaults.mode),
-	}
+	})
 }
 
 func modeSetting(info map[int][]byte, key int, fallback string) string {
@@ -189,13 +235,13 @@ func sessionSettingsFromRequest(mark string, info map[int][]byte) sessionSetting
 func updateSettingsFromInfo(current sessionSettings, info map[int][]byte) sessionSettings {
 	updated := current
 	if _, ok := info[READBUFOPT]; ok {
-		updated.readbuf = intSetting(info, READBUFOPT, updated.readbuf)
+		updated.readbuf = boundedIntSetting(info, READBUFOPT, updated.readbuf, MAX_READ_BUFFER_SIZE)
 	}
 	if _, ok := info[MAXREADOPT]; ok {
-		updated.maxread = intSetting(info, MAXREADOPT, updated.maxread)
+		updated.maxread = boundedIntSetting(info, MAXREADOPT, updated.maxread, MAX_READ_SIZE)
 	}
 	if _, ok := info[UDPFRAGOPT]; ok {
-		updated.udpfrag = intSetting(info, UDPFRAGOPT, updated.udpfrag)
+		updated.udpfrag = udpFragmentSetting(info, UDPFRAGOPT, updated.udpfrag)
 	}
 	if _, ok := info[HALFCLOSEOPT]; ok {
 		updated.halfClose = boolSetting(info, HALFCLOSEOPT, updated.halfClose)
@@ -204,7 +250,7 @@ func updateSettingsFromInfo(current sessionSettings, info map[int][]byte) sessio
 		updated.serverComp = compressionSetting(info, SERVERCOMPOPT, updated.serverComp)
 	}
 	if _, ok := info[SERVERLIMITOPT]; ok {
-		updated.serverLimit = intSetting(info, SERVERLIMITOPT, updated.serverLimit)
+		updated.serverLimit = boundedIntSetting(info, SERVERLIMITOPT, updated.serverLimit, MAX_RAW_DATA_SIZE)
 	}
 	if _, ok := info[UDPTIMEOUTOPT]; ok {
 		updated.udpTimeout = intSetting(info, UDPTIMEOUTOPT, updated.udpTimeout)
@@ -212,17 +258,14 @@ func updateSettingsFromInfo(current sessionSettings, info map[int][]byte) sessio
 	if _, ok := info[MODEOPT]; ok {
 		updated.mode = modeSetting(info, MODEOPT, updated.mode)
 	}
-	return updated
+	return normalizeSessionSettings(updated)
 }
 
 func updateSessionSettings(mark string, info map[int][]byte) bool {
 	lock.Lock()
 	defer lock.Unlock()
 	if sess, ok := sessions[mark]; ok {
-		sess.mu.Lock()
-		sess.settings = updateSettingsFromInfo(sess.settings, info)
-		sess.mu.Unlock()
-		settings[mark] = sess.settings
+		settings[mark] = sess.UpdateSettings(info)
 		return true
 	}
 	if sessSettings, ok := settings[mark]; ok {
@@ -233,9 +276,11 @@ func updateSessionSettings(mark string, info map[int][]byte) bool {
 }
 
 type udpReassembly struct {
-	count  int
-	total  int
-	chunks map[int][]byte
+	count   int
+	total   int
+	size    int
+	created time.Time
+	chunks  map[int][]byte
 }
 
 type udpFragment struct {
@@ -244,8 +289,8 @@ type udpFragment struct {
 }
 
 func udpFragmentPayload(data []byte, udpFragSize int) []udpFragment {
-	if udpFragSize <= 0 {
-		return nil
+	if udpFragSize < MIN_UDP_FRAGMENT_SIZE {
+		udpFragSize = MIN_UDP_FRAGMENT_SIZE
 	}
 	if len(data) <= udpFragSize {
 		return []udpFragment{{meta: nil, data: data}}
@@ -273,6 +318,12 @@ func udpFragmentPayload(data []byte, udpFragSize int) []udpFragment {
 }
 
 func udpReassembleFragment(buffers map[uint32]*udpReassembly, data []byte, meta []byte) ([]byte, bool) {
+	now := time.Now()
+	for id, entry := range buffers {
+		if now.Sub(entry.created) > UDP_REASSEMBLY_TTL {
+			delete(buffers, id)
+		}
+	}
 	if len(meta) == 0 {
 		return data, true
 	}
@@ -283,12 +334,18 @@ func udpReassembleFragment(buffers map[uint32]*udpReassembly, data []byte, meta 
 	index := int(binary.BigEndian.Uint16(meta[4:6]))
 	count := int(binary.BigEndian.Uint16(meta[6:8]))
 	total := int(binary.BigEndian.Uint32(meta[8:12]))
-	if count < 1 || index >= count || total > UDPMAXSIZE {
+	if count < 1 || count > MAX_UDP_REASSEMBLY_FRAGMENTS || index >= count || total > UDPMAXSIZE || len(data) > total || len(data) > UDPMAXSIZE {
+		return nil, false
+	}
+	if count > 1 && len(data) == 0 {
 		return nil, false
 	}
 	entry := buffers[id]
 	if entry == nil {
-		entry = &udpReassembly{count: count, total: total, chunks: make(map[int][]byte)}
+		if len(buffers) >= MAX_UDP_REASSEMBLY {
+			return nil, false
+		}
+		entry = &udpReassembly{count: count, total: total, created: now, chunks: make(map[int][]byte)}
 		buffers[id] = entry
 	}
 	if entry.count != count || entry.total != total {
@@ -297,6 +354,14 @@ func udpReassembleFragment(buffers map[uint32]*udpReassembly, data []byte, meta 
 	}
 	chunk := make([]byte, len(data))
 	copy(chunk, data)
+	if old, ok := entry.chunks[index]; ok {
+		entry.size -= len(old)
+	}
+	entry.size += len(chunk)
+	if entry.size > total || entry.size > UDPMAXSIZE {
+		delete(buffers, id)
+		return nil, false
+	}
 	entry.chunks[index] = chunk
 	if len(entry.chunks) != count {
 		return nil, false
@@ -478,6 +543,13 @@ func writeClassicInfo(w http.ResponseWriter, info map[int][]byte, statusCode int
 	_, _ = w.Write(base64encode(data))
 }
 
+func responseSettings(mark string) sessionSettings {
+	if sess := getSession(mark); sess != nil {
+		return sess.Settings()
+	}
+	return getSettings(mark)
+}
+
 func failInfo(cmd string, mark string, err error) map[int][]byte {
 	msg := "unknown error"
 	if err != nil && err.Error() != "" {
@@ -564,8 +636,8 @@ func relayClassicRequest(w http.ResponseWriter, r *http.Request, info map[int][]
 	}
 	req.Header.Set("Content-Length", fmt.Sprintf("%d", len(body)))
 
-		client := &http.Client{Timeout: 30 * time.Second}
-		response, err := client.Do(req)
+	client := &http.Client{Timeout: 30 * time.Second}
+	response, err := client.Do(req)
 	if err != nil {
 		writeClassicInfo(w, failInfo("REDIRECT", mark, err), HTTPCODE)
 		return true
@@ -673,8 +745,27 @@ func newSession(conn net.Conn, tcp bool, sessSettings sessionSettings) *session 
 
 	go func() {
 		for {
-			buf := make([]byte, sess.settings.readbuf)
+			sessionSettings := sess.Settings()
 			if sess.tcp {
+				readSize := sessionSettings.readbuf
+				for {
+					sess.bufMu.Lock()
+					remaining := sessionSettings.maxread - sess.buf.Len()
+					sess.bufMu.Unlock()
+					if remaining > 0 {
+						if readSize > remaining {
+							readSize = remaining
+						}
+						break
+					}
+					select {
+					case <-sess.done:
+						return
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
+
+				buf := make([]byte, readSize)
 				n, err := sess.conn.Read(buf)
 				if err != nil {
 					if err == io.EOF {
@@ -686,20 +777,12 @@ func newSession(conn net.Conn, tcp bool, sessSettings sessionSettings) *session 
 					sess.Close()
 					return
 				}
-				for {
-					sess.bufMu.Lock()
-					full := sess.buf.Len() > sess.settings.maxread
-					sess.bufMu.Unlock()
-					if !full {
-						break
-					}
-					time.Sleep(10 * time.Millisecond)
-				}
+				sess.Touch()
 				sess.bufMu.Lock()
 				sess.buf.Write(buf[:n])
 				sess.bufMu.Unlock()
 			} else {
-				if time.Since(sess.LastActivity()) > time.Duration(sess.settings.udpTimeout)*time.Second {
+				if time.Since(sess.LastActivity()) > time.Duration(sessionSettings.udpTimeout)*time.Second {
 					sess.Close()
 					return
 				}
@@ -715,16 +798,20 @@ func newSession(conn net.Conn, tcp bool, sessSettings sessionSettings) *session 
 				}
 				for {
 					sess.bufMu.Lock()
-					full := len(sess.udpbuf) > 0 && sess.buf.Len() > sess.settings.maxread
+					full := len(sess.udpbuf) > 0 && sess.buf.Len() > sessionSettings.maxread
 					sess.bufMu.Unlock()
 					if !full {
 						break
 					}
-					time.Sleep(10 * time.Millisecond)
+					select {
+					case <-sess.done:
+						return
+					case <-time.After(10 * time.Millisecond):
+					}
 				}
 				sess.bufMu.Lock()
 				sess.Touch()
-				for _, fragment := range udpFragmentPayload(udpBuf[:n], sess.settings.udpfrag) {
+				for _, fragment := range udpFragmentPayload(udpBuf[:n], sessionSettings.udpfrag) {
 					packet := make([]byte, len(fragment.data))
 					copy(packet, fragment.data)
 					meta := make([]byte, len(fragment.meta))
@@ -743,8 +830,13 @@ func newSession(conn net.Conn, tcp bool, sessSettings sessionSettings) *session 
 			case <-sess.done:
 				return
 			case input := <-sess.input:
+				if input.closeAfter {
+					sess.Close()
+					return
+				}
 				if sess.tcp {
 					if input.shutdownWrite {
+						sess.Touch()
 						sess.mu.Lock()
 						if sess.closed || sess.localWriteClosed {
 							sess.mu.Unlock()
@@ -765,10 +857,12 @@ func newSession(conn net.Conn, tcp bool, sessSettings sessionSettings) *session 
 						continue
 					}
 					err := writeAll(sess.conn, input.data)
+					sess.releaseTCPWrite(len(input.data))
 					if err != nil {
 						sess.Close()
 						return
 					}
+					sess.Touch()
 					continue
 				}
 
@@ -797,6 +891,15 @@ func newSession(conn net.Conn, tcp bool, sessSettings sessionSettings) *session 
 	return sess
 }
 
+type setupReservation struct {
+	key       string
+	createdAt time.Time
+	ctx       context.Context
+	cancel    context.CancelFunc
+	done      chan struct{}
+	once      sync.Once
+}
+
 type session struct {
 	conn                net.Conn
 	listener            net.Listener
@@ -819,6 +922,11 @@ type session struct {
 	uOpen               bool
 	settings            sessionSettings
 	lastActivity        time.Time
+	setupKey            string
+	boundHost           string
+	boundPort           string
+	pendingWriteBytes   int
+	pendingWriteItems   int
 }
 
 type sessionInput struct {
@@ -826,6 +934,7 @@ type sessionInput struct {
 	udpmeta       []byte
 	dst           string
 	shutdownWrite bool
+	closeAfter    bool
 }
 
 type udpPacket struct {
@@ -836,13 +945,20 @@ type udpPacket struct {
 
 func getSession(mark string) *session {
 	lock.Lock()
-	defer lock.Unlock()
-	return sessions[mark]
+	sess := sessions[mark]
+	lock.Unlock()
+	if sess != nil {
+		sess.Touch()
+	}
+	return sess
 }
 
-func setSession(mark string, sess *session) {
+func deleteSessionIfCurrent(mark string, expected *session) {
 	lock.Lock()
-	sessions[mark] = sess
+	if sessions[mark] == expected {
+		delete(sessions, mark)
+		delete(settings, mark)
+	}
 	lock.Unlock()
 }
 
@@ -856,8 +972,172 @@ func deleteSession(mark string) {
 func closeSession(mark string, sess *session) {
 	if sess != nil {
 		sess.Close()
+		deleteSessionIfCurrent(mark, sess)
+		return
 	}
 	deleteSession(mark)
+}
+
+func setupFingerprint(command, address string, sessSettings sessionSettings) string {
+	return fmt.Sprintf("%s|%s|%d|%d|%d|%t|%s|%d|%d|%s", command, address,
+		sessSettings.readbuf, sessSettings.maxread, sessSettings.udpfrag,
+		sessSettings.halfClose, sessSettings.serverComp, sessSettings.serverLimit,
+		sessSettings.udpTimeout, sessSettings.mode)
+}
+
+func existingSetup(mark, key string) (*session, bool) {
+	lock.Lock()
+	defer lock.Unlock()
+	sess := sessions[mark]
+	if sess == nil {
+		return nil, false
+	}
+	return sess, sess.setupKey == key
+}
+
+func beginSetupReservation(mark, key string) (*session, *setupReservation, bool, string) {
+	lock.Lock()
+	defer lock.Unlock()
+	if sess := sessions[mark]; sess != nil {
+		if sess.setupKey == key {
+			return sess, nil, false, ""
+		}
+		return nil, nil, false, "Session mark already in use"
+	}
+	if reservation := setupReservations[mark]; reservation != nil {
+		if reservation.key == key {
+			return nil, reservation, false, ""
+		}
+		return nil, nil, false, "Session mark already in use"
+	}
+	if MAX_SERVER_SESSION_CAP <= 0 || len(sessions)+len(setupReservations) >= MAX_SERVER_SESSION_CAP {
+		return nil, nil, false, "Server session limit reached"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), SETUP_RESERVATION_TIMEOUT)
+	reservation := &setupReservation{
+		key:       key,
+		createdAt: time.Now(),
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+	}
+	setupReservations[mark] = reservation
+	return nil, reservation, true, ""
+}
+
+func finishSetupReservation(reservation *setupReservation) {
+	if reservation == nil {
+		return
+	}
+	reservation.cancel()
+	reservation.once.Do(func() { close(reservation.done) })
+}
+
+func commitSetupReservation(mark string, reservation *setupReservation, sess *session) bool {
+	lock.Lock()
+	if reservation == nil || setupReservations[mark] != reservation || sessions[mark] != nil {
+		lock.Unlock()
+		return false
+	}
+	delete(setupReservations, mark)
+	sessions[mark] = sess
+	settings[mark] = sess.settings
+	lock.Unlock()
+	finishSetupReservation(reservation)
+	return true
+}
+
+func cancelSetupReservation(mark string, reservation *setupReservation) bool {
+	lock.Lock()
+	if reservation == nil || setupReservations[mark] != reservation {
+		lock.Unlock()
+		return false
+	}
+	delete(setupReservations, mark)
+	lock.Unlock()
+	finishSetupReservation(reservation)
+	return true
+}
+
+func waitSetupReservation(ctx context.Context, reservation *setupReservation) bool {
+	if reservation == nil {
+		return false
+	}
+	timer := time.NewTimer(SETUP_RESERVATION_TIMEOUT)
+	defer timer.Stop()
+	select {
+	case <-reservation.done:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
+func disconnectMark(mark string) {
+	var sess *session
+	var reservation *setupReservation
+	lock.Lock()
+	sess = sessions[mark]
+	reservation = setupReservations[mark]
+	delete(sessions, mark)
+	delete(settings, mark)
+	delete(setupReservations, mark)
+	lock.Unlock()
+	finishSetupReservation(reservation)
+	if sess != nil {
+		sess.CloseAfterWrites()
+	}
+}
+
+func cleanupExpiredSessions(now time.Time) {
+	var expired []*session
+	var marks []string
+	var expiredReservations []*setupReservation
+	var reservationMarks []string
+	lock.Lock()
+	for mark, sess := range sessions {
+		if now.Sub(sess.LastActivity()) > TCP_SESSION_IDLE_TIME {
+			delete(sessions, mark)
+			delete(settings, mark)
+			expired = append(expired, sess)
+			marks = append(marks, mark)
+		}
+	}
+	for mark, reservation := range setupReservations {
+		if now.Sub(reservation.createdAt) > SETUP_RESERVATION_TIMEOUT {
+			delete(setupReservations, mark)
+			expiredReservations = append(expiredReservations, reservation)
+			reservationMarks = append(reservationMarks, mark)
+		}
+	}
+	lock.Unlock()
+	for i, sess := range expired {
+		log.Printf("[CLEANUP] expiring idle session %s", marks[i])
+		sess.Close()
+	}
+	for i, reservation := range expiredReservations {
+		log.Printf("[CLEANUP] expiring pending setup %s", reservationMarks[i])
+		finishSetupReservation(reservation)
+	}
+}
+
+func startSessionCleaner() {
+	interval := TCP_SESSION_IDLE_TIME / 2
+	if interval < time.Second {
+		interval = time.Second
+	}
+	if interval > time.Minute {
+		interval = time.Minute
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			cleanupExpiredSessions(now)
+		}
+	}()
 }
 
 func splitAddr(addr string) (string, string, bool) {
@@ -900,20 +1180,86 @@ func (sess *session) LastActivity() time.Time {
 	return sess.lastActivity
 }
 
-func (sess *session) WriteTCP(buf []byte) error {
+func (sess *session) Settings() sessionSettings {
 	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.settings
+}
+
+func (sess *session) UpdateSettings(info map[int][]byte) sessionSettings {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.settings = updateSettingsFromInfo(sess.settings, info)
+	return sess.settings
+}
+
+func (sess *session) dropBufferedUDPDataLocked(n int) {
+	if n <= 0 || sess.buf.Len() == 0 {
+		return
+	}
+	if n >= sess.buf.Len() {
+		sess.buf.Reset()
+		return
+	}
+	_ = sess.buf.Next(n)
+}
+
+func (sess *session) reserveTCPWrite(size int) error {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
 	if sess.closed {
-		sess.mu.Unlock()
 		return fmt.Errorf("conn closed")
 	}
+	if size < 0 || size > MAX_TCP_WRITE_QUEUE_SIZE-sess.pendingWriteBytes || sess.pendingWriteItems >= MAX_TCP_WRITE_QUEUE_ITEMS {
+		return fmt.Errorf("TCP write queue limit exceeded")
+	}
+	sess.pendingWriteBytes += size
+	sess.pendingWriteItems++
+	return nil
+}
+
+func (sess *session) releaseTCPWrite(size int) {
+	sess.mu.Lock()
+	sess.pendingWriteBytes -= size
+	if sess.pendingWriteBytes < 0 {
+		sess.pendingWriteBytes = 0
+	}
+	if sess.pendingWriteItems > 0 {
+		sess.pendingWriteItems--
+	}
 	sess.mu.Unlock()
+}
+
+func (sess *session) WriteTCPContext(ctx context.Context, buf []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := sess.reserveTCPWrite(len(buf)); err != nil {
+		return err
+	}
+	queued := false
+	defer func() {
+		if !queued {
+			sess.releaseTCPWrite(len(buf))
+		}
+	}()
 
 	select {
 	case sess.input <- sessionInput{data: buf}:
+		queued = true
 		return nil
 	case <-sess.done:
 		return fmt.Errorf("conn closed")
+	case <-ctx.Done():
+		return ctx.Err()
 	}
+}
+
+func (sess *session) WriteTCP(buf []byte) error {
+	return sess.WriteTCPContext(context.Background(), buf)
 }
 
 func (sess *session) WriteUDP(buf []byte, meta []byte, dst string) error {
@@ -980,8 +1326,40 @@ func (sess *session) Close() {
 	})
 }
 
+func (sess *session) CloseAfterWrites() {
+	sess.mu.Lock()
+	if sess.closed {
+		sess.mu.Unlock()
+		return
+	}
+	sess.mu.Unlock()
+
+	// Preserve queued-write ordering, but never let a blocked peer retain a
+	// detached session forever after DISCONNECT.
+	go func() {
+		timer := time.NewTimer(sessionDrainTimeout)
+		defer timer.Stop()
+
+		select {
+		case sess.input <- sessionInput{closeAfter: true}:
+		case <-sess.done:
+			return
+		case <-timer.C:
+			sess.Close()
+			return
+		}
+
+		select {
+		case <-sess.done:
+		case <-timer.C:
+			sess.Close()
+		}
+	}()
+}
+
 func writeStreamFrame(w http.ResponseWriter, sess *session, info map[int][]byte) error {
-	data := blv_encode_compact(info, sess.settings.serverComp, sess.settings.serverLimit)
+	sessionSettings := sess.Settings()
+	data := blv_encode_compact(info, sessionSettings.serverComp, sessionSettings.serverLimit)
 	encoded := base64encode(data)
 	encoded = []byte(strings.TrimRight(string(encoded), "="))
 	_, err := fmt.Fprintf(w, "%08x", len(encoded))
@@ -1024,9 +1402,7 @@ func applyUplinkFrame(sess *session, info map[int][]byte) error {
 	case "HEARTBEAT":
 		return nil
 	case "UPDATE_SETTINGS":
-		sess.mu.Lock()
-		sess.settings = updateSettingsFromInfo(sess.settings, info)
-		sess.mu.Unlock()
+		sess.UpdateSettings(info)
 		return nil
 	case "DATA":
 		if sess.tcp {
@@ -1034,24 +1410,25 @@ func applyUplinkFrame(sess *session, info map[int][]byte) error {
 		}
 		ip := string(info[IP])
 		port := string(info[PORT])
-		dst := ip + ":" + port
+		dst := net.JoinHostPort(ip, port)
 		sess.mu.Lock()
 		sess.dst = dst
 		sess.mu.Unlock()
 		return sess.WriteUDP(info[DATA], info[UDPFRAG], dst)
 	case "SHUT_WR":
-		if !sess.settings.halfClose || !sess.tcp {
+		if !sess.tcp {
 			return nil
 		}
 		return sess.ShutdownWrite()
 	case "DISCONNECT":
-		sess.Close()
-		return io.EOF
+		sess.CloseAfterWrites()
+		return errFullDuplexDisconnect
 	}
 	return nil
 }
 
 func handleFullDuplex(w http.ResponseWriter, r *http.Request, reader io.Reader, first map[int][]byte) {
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	if len(first[REDIRECTURL]) > 0 {
 		probeSession := &session{settings: defaultSettings()}
 		_ = writeStreamFrame(w, probeSession, map[int][]byte{
@@ -1088,15 +1465,16 @@ func handleFullDuplex(w http.ResponseWriter, r *http.Request, reader io.Reader, 
 		flusher.Flush()
 	}
 
-	done := make(chan struct{})
+	uplinkResult := make(chan error, 1)
 	go func() {
-		defer close(done)
 		for {
 			info, err := readStreamFrame(reader)
 			if err != nil {
+				uplinkResult <- err
 				return
 			}
 			if err := applyUplinkFrame(sess, info); err != nil {
+				uplinkResult <- err
 				return
 			}
 		}
@@ -1106,18 +1484,22 @@ func handleFullDuplex(w http.ResponseWriter, r *http.Request, reader io.Reader, 
 	defer ticker.Stop()
 	lastHeartbeat := time.Now()
 	heartbeatInterval := 5 * time.Second
-	doneCh := done
+	uplinkResultCh := (<-chan error)(uplinkResult)
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-sess.done:
-			deleteSession(mark)
+			deleteSessionIfCurrent(mark, sess)
 			abnormalExit = false
 			return
-		case <-doneCh:
-			doneCh = nil
+		case err := <-uplinkResultCh:
+			uplinkResultCh = nil
+			if !errors.Is(err, errFullDuplexDisconnect) {
+				return
+			}
 		case <-ticker.C:
+			sess.Touch()
 			frame := map[int][]byte{STATUS: []byte("OK")}
 			sent := false
 			sess.bufMu.Lock()
@@ -1133,6 +1515,7 @@ func handleFullDuplex(w http.ResponseWriter, r *http.Request, reader io.Reader, 
 			} else if len(sess.udpbuf) > 0 {
 				packet := sess.udpbuf[0]
 				sess.udpbuf = sess.udpbuf[1:]
+				sess.dropBufferedUDPDataLocked(len(packet.data))
 				frame[CMD] = []byte("DATA")
 				frame[DATA] = packet.data
 				if len(packet.meta) > 0 {
@@ -1150,14 +1533,15 @@ func handleFullDuplex(w http.ResponseWriter, r *http.Request, reader io.Reader, 
 				remoteWriteClosed := sess.tcp && sess.remoteWriteClosed
 				remoteWriteNotified := sess.remoteWriteNotified
 				closed := sess.closed
-				if remoteWriteClosed && sess.settings.halfClose && !remoteWriteNotified {
+				halfClose := sess.settings.halfClose
+				if remoteWriteClosed && halfClose && !remoteWriteNotified {
 					sess.remoteWriteNotified = true
 				}
 				sess.mu.Unlock()
-				if remoteWriteClosed && sess.settings.halfClose && !remoteWriteNotified {
+				if remoteWriteClosed && halfClose && !remoteWriteNotified {
 					frame[CMD] = []byte("SHUT_WR")
 					sent = true
-				} else if remoteWriteClosed && !sess.settings.halfClose || closed {
+				} else if remoteWriteClosed && !halfClose || closed {
 					closeSession(mark, sess)
 					abnormalExit = false
 					return
@@ -1200,6 +1584,7 @@ func handleDownlink(w http.ResponseWriter, r *http.Request, mark string) {
 		case <-sess.done:
 			return
 		case <-ticker.C:
+			sess.Touch()
 			frame := map[int][]byte{STATUS: []byte("OK")}
 			sent := false
 			sess.bufMu.Lock()
@@ -1215,6 +1600,7 @@ func handleDownlink(w http.ResponseWriter, r *http.Request, mark string) {
 			} else if len(sess.udpbuf) > 0 {
 				packet := sess.udpbuf[0]
 				sess.udpbuf = sess.udpbuf[1:]
+				sess.dropBufferedUDPDataLocked(len(packet.data))
 				frame[CMD] = []byte("DATA")
 				frame[DATA] = packet.data
 				if len(packet.meta) > 0 {
@@ -1232,14 +1618,15 @@ func handleDownlink(w http.ResponseWriter, r *http.Request, mark string) {
 				remoteWriteClosed := sess.tcp && sess.remoteWriteClosed
 				remoteWriteNotified := sess.remoteWriteNotified
 				closed := sess.closed
-				if remoteWriteClosed && sess.settings.halfClose && !remoteWriteNotified {
+				halfClose := sess.settings.halfClose
+				if remoteWriteClosed && halfClose && !remoteWriteNotified {
 					sess.remoteWriteNotified = true
 				}
 				sess.mu.Unlock()
-				if remoteWriteClosed && sess.settings.halfClose && !remoteWriteNotified {
+				if remoteWriteClosed && halfClose && !remoteWriteNotified {
 					frame[CMD] = []byte("SHUT_WR")
 					sent = true
-				} else if remoteWriteClosed && !sess.settings.halfClose {
+				} else if remoteWriteClosed && !halfClose {
 					return
 				} else if closed {
 					return
@@ -1265,7 +1652,7 @@ func roger(w http.ResponseWriter, r *http.Request) {
 	reader := bufio.NewReader(r.Body)
 	if header, err := reader.Peek(8); err == nil {
 		frameLen := 0
-			if _, err := fmt.Sscanf(string(header), "%08x", &frameLen); err == nil && frameLen >= 0 && frameLen <= MAX_STREAM_FRAME_SIZE {
+		if _, err := fmt.Sscanf(string(header), "%08x", &frameLen); err == nil && frameLen >= 0 && frameLen <= MAX_STREAM_FRAME_SIZE {
 			if payload, err := reader.Peek(8 + frameLen); err == nil {
 				raw, err := base64decodeCompact(payload[8:])
 				if err == nil {
@@ -1335,42 +1722,107 @@ func roger(w http.ResponseWriter, r *http.Request) {
 			}
 		case "CONNECT":
 			ip := string(info[IP])
-			port_str := string(info[PORT])
-			targetAddr := ip + ":" + port_str
-			conn, err := net.DialTimeout("tcp", targetAddr, time.Millisecond*3000)
-			if err == nil {
-				setSession(mark, newSession(conn, true, sessionSettingsFromRequest(mark, info)))
-				rinfo[STATUS] = []byte("OK")
-			} else {
-				rinfo = failInfo(cmd, mark, err)
+			portText := string(info[PORT])
+			targetAddr := net.JoinHostPort(ip, portText)
+			sessSettings := sessionSettingsFromRequest(mark, info)
+			setupKey := setupFingerprint(cmd, targetAddr, sessSettings)
+			cleanupExpiredSessions(time.Now())
+			existing, reservation, owner, admissionError := beginSetupReservation(mark, setupKey)
+			if admissionError != "" {
+				rinfo = failInfoText(cmd, mark, admissionError)
+				break
 			}
+			if existing != nil {
+				existing.Touch()
+				rinfo[STATUS] = []byte("OK")
+				break
+			}
+			if !owner {
+				if !waitSetupReservation(r.Context(), reservation) {
+					rinfo = failInfoText(cmd, mark, "Session setup wait cancelled")
+					break
+				}
+				if replay, identical := existingSetup(mark, setupKey); replay != nil && identical {
+					replay.Touch()
+					rinfo[STATUS] = []byte("OK")
+				} else {
+					rinfo = failInfoText(cmd, mark, "Session setup failed")
+				}
+				break
+			}
+			dialer := net.Dialer{Timeout: 3 * time.Second}
+			conn, err := dialer.DialContext(reservation.ctx, "tcp", targetAddr)
+			if err != nil {
+				cancelSetupReservation(mark, reservation)
+				rinfo = failInfo(cmd, mark, err)
+				break
+			}
+			sess := newSession(conn, true, sessSettings)
+			sess.setupKey = setupKey
+			if !commitSetupReservation(mark, reservation, sess) {
+				sess.Close()
+				rinfo = failInfoText(cmd, mark, "Session setup cancelled")
+				break
+			}
+			rinfo[STATUS] = []byte("OK")
 		case "BIND":
 			ip := string(info[IP])
-			port := string(info[PORT])
+			portText := string(info[PORT])
+			addr := net.JoinHostPort(ip, portText)
+			sessSettings := sessionSettingsFromRequest(mark, info)
+			setupKey := setupFingerprint(cmd, addr, sessSettings)
+			cleanupExpiredSessions(time.Now())
+			existing, reservation, owner, admissionError := beginSetupReservation(mark, setupKey)
+			if admissionError != "" {
+				rinfo = failInfoText(cmd, mark, admissionError)
+				break
+			}
+			if existing != nil {
+				existing.Touch()
+				rinfo[STATUS] = []byte("OK")
+				rinfo[IP] = []byte(existing.boundHost)
+				rinfo[PORT] = []byte(existing.boundPort)
+				break
+			}
+			if !owner {
+				if !waitSetupReservation(r.Context(), reservation) {
+					rinfo = failInfoText(cmd, mark, "Session setup wait cancelled")
+					break
+				}
+				if replay, identical := existingSetup(mark, setupKey); replay != nil && identical {
+					replay.Touch()
+					rinfo[STATUS] = []byte("OK")
+					rinfo[IP] = []byte(replay.boundHost)
+					rinfo[PORT] = []byte(replay.boundPort)
+				} else {
+					rinfo = failInfoText(cmd, mark, "Session setup failed")
+				}
+				break
+			}
 
-			addr := ip + ":" + port
-			l, err := net.Listen("tcp", addr)
+			listenConfig := net.ListenConfig{}
+			l, err := listenConfig.Listen(reservation.ctx, "tcp", addr)
 			if err != nil {
+				cancelSetupReservation(mark, reservation)
 				rinfo = failInfo(cmd, mark, err)
 				break
 			}
 			tcpListener, ok := l.(*net.TCPListener)
 			if !ok {
 				l.Close()
+				cancelSetupReservation(mark, reservation)
 				rinfo = failInfoText(cmd, mark, "Invalid TCP listener")
 				break
 			}
 
-			host, port, ok := splitAddr(l.Addr().String())
+			boundHost, boundPort, ok := splitAddr(l.Addr().String())
 			if !ok {
 				l.Close()
+				cancelSetupReservation(mark, reservation)
 				rinfo = failInfoText(cmd, mark, "Invalid bind address")
 				break
 			}
 
-			rinfo[STATUS] = []byte("OK")
-			rinfo[IP] = []byte(host)
-			rinfo[PORT] = []byte(port)
 			bindSess := &session{
 				listener:     l,
 				buf:          new(bytes.Buffer),
@@ -1378,10 +1830,20 @@ func roger(w http.ResponseWriter, r *http.Request) {
 				done:         make(chan struct{}),
 				tcp:          true,
 				udpin:        make(map[uint32]*udpReassembly),
-				settings:     sessionSettingsFromRequest(mark, info),
+				settings:     sessSettings,
 				lastActivity: time.Now(),
+				setupKey:     setupKey,
+				boundHost:    boundHost,
+				boundPort:    boundPort,
 			}
-			setSession(mark, bindSess)
+			if !commitSetupReservation(mark, reservation, bindSess) {
+				bindSess.Close()
+				rinfo = failInfoText(cmd, mark, "Session setup cancelled")
+				break
+			}
+			rinfo[STATUS] = []byte("OK")
+			rinfo[IP] = []byte(boundHost)
+			rinfo[PORT] = []byte(boundPort)
 
 			go func() {
 				defer l.Close()
@@ -1406,31 +1868,81 @@ func roger(w http.ResponseWriter, r *http.Request) {
 					}
 					sess := newSession(conn, true, bindSess.settings)
 					sess.client = conn.RemoteAddr().String()
+					sess.setupKey = bindSess.setupKey
+					sess.boundHost = bindSess.boundHost
+					sess.boundPort = bindSess.boundPort
 					sessions[mark] = sess
+					settings[mark] = sess.settings
 					lock.Unlock()
+					bindSess.Close()
 					return
 				}
 			}()
 		case "UDP":
 			ip := string(info[IP])
-			port := string(info[PORT])
-			addr, err := net.ResolveUDPAddr("udp", ip+":"+port)
+			portText := string(info[PORT])
+			requestedAddr := net.JoinHostPort(ip, portText)
+			sessSettings := sessionSettingsFromRequest(mark, info)
+			setupKey := setupFingerprint(cmd, requestedAddr, sessSettings)
+			cleanupExpiredSessions(time.Now())
+			existing, reservation, owner, admissionError := beginSetupReservation(mark, setupKey)
+			if admissionError != "" {
+				rinfo = failInfoText(cmd, mark, admissionError)
+				break
+			}
+			if existing != nil {
+				existing.Touch()
+				rinfo[STATUS] = []byte("OK")
+				rinfo[IP] = []byte(existing.boundHost)
+				rinfo[PORT] = []byte(existing.boundPort)
+				break
+			}
+			if !owner {
+				if !waitSetupReservation(r.Context(), reservation) {
+					rinfo = failInfoText(cmd, mark, "Session setup wait cancelled")
+					break
+				}
+				if replay, identical := existingSetup(mark, setupKey); replay != nil && identical {
+					replay.Touch()
+					rinfo[STATUS] = []byte("OK")
+					rinfo[IP] = []byte(replay.boundHost)
+					rinfo[PORT] = []byte(replay.boundPort)
+				} else {
+					rinfo = failInfoText(cmd, mark, "Session setup failed")
+				}
+				break
+			}
+			listenConfig := net.ListenConfig{}
+			packetConn, err := listenConfig.ListenPacket(reservation.ctx, "udp", requestedAddr)
 			if err != nil {
+				cancelSetupReservation(mark, reservation)
 				rinfo = failInfo(cmd, mark, err)
 				break
 			}
-			conn, err := net.ListenUDP("udp", addr)
-			if err == nil {
-				setSession(mark, newSession(conn, false, sessionSettingsFromRequest(mark, info)))
-				rinfo[STATUS] = []byte("OK")
-				host, port, ok := splitAddr(conn.LocalAddr().String())
-				if ok {
-					rinfo[IP] = []byte(host)
-					rinfo[PORT] = []byte(port)
-				}
-			} else {
-				rinfo = failInfo(cmd, mark, err)
+			conn, ok := packetConn.(*net.UDPConn)
+			if !ok {
+				packetConn.Close()
+				cancelSetupReservation(mark, reservation)
+				rinfo = failInfoText(cmd, mark, "Invalid UDP listener")
+				break
 			}
+			sess := newSession(conn, false, sessSettings)
+			sess.setupKey = setupKey
+			host, port, ok := splitAddr(conn.LocalAddr().String())
+			if ok {
+				sess.boundHost = host
+				sess.boundPort = port
+			}
+			if !commitSetupReservation(mark, reservation, sess) {
+				sess.Close()
+				rinfo = failInfoText(cmd, mark, "Session setup cancelled")
+				break
+			}
+			if ok {
+				rinfo[IP] = []byte(host)
+				rinfo[PORT] = []byte(port)
+			}
+			rinfo[STATUS] = []byte("OK")
 		case "CHECK":
 			session := getSession(mark)
 
@@ -1451,11 +1963,11 @@ func roger(w http.ResponseWriter, r *http.Request) {
 				data := info[DATA]
 				var err error
 				if sess.tcp {
-					err = sess.WriteTCP(data)
+					err = sess.WriteTCPContext(r.Context(), data)
 				} else {
 					ip := string(info[IP])
 					port := string(info[PORT])
-					dst := ip + ":" + port
+					dst := net.JoinHostPort(ip, port)
 					sess.mu.Lock()
 					sess.dst = dst
 					sess.mu.Unlock()
@@ -1487,6 +1999,7 @@ func roger(w http.ResponseWriter, r *http.Request) {
 				} else if len(sess.udpbuf) > 0 {
 					packet := sess.udpbuf[0]
 					sess.udpbuf = sess.udpbuf[1:]
+					sess.dropBufferedUDPDataLocked(len(packet.data))
 					rinfo[DATA] = packet.data
 					if len(packet.meta) > 0 {
 						rinfo[UDPFRAG] = packet.meta
@@ -1496,7 +2009,6 @@ func roger(w http.ResponseWriter, r *http.Request) {
 						rinfo[IP] = []byte(host)
 						rinfo[PORT] = []byte(port)
 					}
-					sess.buf.Reset()
 					hasData = true
 				}
 				sess.bufMu.Unlock()
@@ -1504,14 +2016,15 @@ func roger(w http.ResponseWriter, r *http.Request) {
 					sess.mu.Lock()
 					remoteWriteClosed := sess.tcp && sess.remoteWriteClosed
 					remoteWriteNotified := sess.remoteWriteNotified
-					if remoteWriteClosed && sess.settings.halfClose && !remoteWriteNotified {
+					halfClose := sess.settings.halfClose
+					if remoteWriteClosed && halfClose && !remoteWriteNotified {
 						sess.remoteWriteNotified = true
 					}
 					closed := sess.closed
 					sess.mu.Unlock()
-					if remoteWriteClosed && sess.settings.halfClose && !remoteWriteNotified {
+					if remoteWriteClosed && halfClose && !remoteWriteNotified {
 						rinfo[CMD] = []byte("SHUT_WR")
-					} else if remoteWriteClosed && !sess.settings.halfClose {
+					} else if remoteWriteClosed && !halfClose {
 						closeSession(mark, sess)
 						rinfo = failInfoText(cmd, mark, "Session is closed")
 					} else if closed {
@@ -1528,10 +2041,6 @@ func roger(w http.ResponseWriter, r *http.Request) {
 
 		case "SHUT_WR":
 			sess := getSession(mark)
-			if sess == nil || !sess.settings.halfClose {
-				rinfo = failInfoText(cmd, mark, "Half-close mode is disabled")
-				break
-			}
 			if sess != nil {
 				err := sess.ShutdownWrite()
 				if err == nil {
@@ -1544,11 +2053,7 @@ func roger(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case "DISCONNECT":
-			sess := getSession(mark)
-			if sess != nil {
-				sess.Close()
-				deleteSession(mark)
-			}
+			disconnectMark(mark)
 			rinfo[STATUS] = []byte("OK")
 
 		default:
@@ -1557,7 +2062,7 @@ func roger(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		sessSettings := getSettings(mark)
+		sessSettings := responseSettings(mark)
 		data := blv_encode(rinfo, sessSettings.serverComp, sessSettings.serverLimit)
 		fmt.Fprintf(w, "%s", base64encode(data))
 	} else {
@@ -1574,6 +2079,7 @@ func main() {
 	}
 	zip(en_map, en, de)
 	zip(de_map, de, en)
+	startSessionCleaner()
 
 	listen_addr := os.Args[1]
 	if !strings.ContainsAny(listen_addr, ":") {

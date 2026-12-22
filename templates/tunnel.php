@@ -15,6 +15,14 @@ define("MAX_RAW_DATA_SIZE", 1024 * 1024);
 define("MAX_STREAM_FRAME_SIZE", 2 * 1024 * 1024);
 define("MAX_HTTP_BODY_SIZE", 3 * 1024 * 1024);
 define("MAX_REDIRECT_BODY_SIZE", 4 * 1024 * 1024);
+define("MAX_READ_BUFFER_SIZE", 1024 * 1024);
+define("MAX_READ_SIZE", 1024 * 1024);
+define("MAX_UDP_FRAGMENT_SIZE", 65507);
+define("MAX_TCP_WRITE_QUEUE_SIZE", 6 * 1024 * 1024);
+define("UDP_REASSEMBLY_TTL", 30);
+define("MAX_UDP_REASSEMBLY_SETS", 64);
+define("MAX_UDP_REASSEMBLY_FRAGMENTS", 4096);
+define("MIN_UDP_FRAGMENT_SIZE", intval(ceil(MAX_UDP_FRAGMENT_SIZE / MAX_UDP_REASSEMBLY_FRAGMENTS)));
 
 function blv_decode($data) {
     $data_len = strlen($data);
@@ -223,8 +231,212 @@ function roger_state_dir() {
     return sys_get_temp_dir();
 }
 
-function roger_state_file($mark, $name) {
-    return roger_state_dir() . "/session_" . sha1($mark . "_" . $name);
+function roger_new_session_identifier() {
+    try {
+        return bin2hex(random_bytes(16));
+    } catch (Exception $e) {
+        return sha1(uniqid("roger-session-", true) . mt_rand());
+    }
+}
+
+function roger_session_key($mark, $generation) {
+    return $generation === "" ? $mark : $mark . "|" . $generation;
+}
+
+function roger_state_file($mark, $name, $generation = "") {
+    if ($name === "lock") {
+        return roger_state_dir() . "/session_" . sha1($mark . "_lock");
+    }
+    return roger_state_dir() . "/session_" . sha1(roger_session_key($mark, $generation) . "_" . $name);
+}
+
+function roger_session_paths($mark, $generation) {
+    return array(
+        "readfile" => roger_state_file($mark, "read", $generation),
+        "eoffile" => roger_state_file($mark, "eof", $generation),
+        "runfile" => roger_state_file($mark, "run", $generation),
+        "lockfile" => roger_state_file($mark, "lock"),
+        "tcpwritefile" => roger_state_file($mark, "tcp_write", $generation),
+        "commandfile" => roger_state_file($mark, "command", $generation),
+        "peerfile" => roger_state_file($mark, "peer", $generation),
+        "shutdownfile" => roger_state_file($mark, "shutdown", $generation),
+        "shutdownackfile" => roger_state_file($mark, "shutdown_ack", $generation),
+        "remoteeoffile" => roger_state_file($mark, "remote_eof", $generation),
+        "remoteeofsentfile" => roger_state_file($mark, "remote_eof_sent", $generation),
+        "controlfile" => roger_state_file($mark, "control", $generation),
+        "udpwritefile" => roger_state_file($mark, "udp_write", $generation),
+        "udppacketfile" => roger_state_file($mark, "udp_packets", $generation),
+        "udpinfile" => roger_state_file($mark, "udp_in", $generation),
+        "udppeerfile" => roger_state_file($mark, "udp_peer", $generation),
+        "udpactivityfile" => roger_state_file($mark, "udp_activity", $generation),
+        "settings" => roger_session_key($mark, $generation)
+    );
+}
+
+function roger_session_registry_file($mark) {
+    return roger_state_dir() . "/roger_active_" . sha1($mark);
+}
+
+function roger_session_registry_data($path) {
+    $raw = roger_file_get($path, "");
+    if ($raw === "") return array("mark" => "", "token" => "", "generation" => "");
+    $decoded = json_decode($raw, true);
+    if (is_array($decoded) && isset($decoded["mark"])) {
+        return array(
+            "mark" => (string)$decoded["mark"],
+            "token" => isset($decoded["token"]) ? (string)$decoded["token"] : "",
+            "generation" => isset($decoded["generation"]) ? (string)$decoded["generation"] : ""
+        );
+    }
+    // Backward compatibility for registry files created before reservation tokens.
+    return array("mark" => $raw, "token" => "", "generation" => "");
+}
+
+function roger_registry_matches($registry, $mark, $generation, $token = null) {
+    if ($registry["mark"] !== $mark || $registry["generation"] !== $generation) return false;
+    return $token === null || $registry["token"] === $token;
+}
+
+function roger_session_files($mark, $generation = "") {
+    $names = array("read", "eof", "run", "tcp_write", "command", "peer", "shutdown", "shutdown_ack", "remote_eof", "remote_eof_sent", "control", "udp_write", "udp_packets", "udp_in", "udp_peer", "udp_activity", "settings");
+    $files = array();
+    foreach ($names as $name) $files[] = roger_state_file($mark, $name, $generation);
+    return $files;
+}
+
+function roger_clear_session_generation_unlocked($mark, $generation) {
+    roger_file_put_bool_unlocked(roger_state_file($mark, "run", $generation), false);
+    foreach (roger_session_files($mark, $generation) as $path) roger_file_clear($path);
+}
+
+function roger_remove_session_files($mark, $expectedGeneration = null) {
+    $admissionLock = roger_lock_acquire(roger_state_dir() . "/roger_admission.lock");
+    if ($admissionLock === false) return false;
+    $registryPath = roger_session_registry_file($mark);
+    $observed = roger_session_registry_data($registryPath);
+    if ($observed["mark"] !== $mark || ($expectedGeneration !== null && $observed["generation"] !== $expectedGeneration)) {
+        roger_lock_release($admissionLock);
+        return false;
+    }
+    $stateLock = roger_lock_acquire(roger_state_file($mark, "lock"));
+    if ($stateLock === false) {
+        roger_lock_release($admissionLock);
+        return false;
+    }
+    $registry = roger_session_registry_data($registryPath);
+    $matches = $registry["mark"] === $mark && ($expectedGeneration === null || $registry["generation"] === $expectedGeneration);
+    if ($matches) {
+        roger_clear_session_generation_unlocked($mark, $registry["generation"]);
+        roger_file_clear($registryPath);
+    }
+    roger_lock_release($stateLock);
+    roger_lock_release($admissionLock);
+    return $matches;
+}
+
+function roger_remove_reserved_session_files($mark, $token, $generation = null) {
+    $admissionLock = roger_lock_acquire(roger_state_dir() . "/roger_admission.lock");
+    if ($admissionLock === false) return false;
+    $registryPath = roger_session_registry_file($mark);
+    $observed = roger_session_registry_data($registryPath);
+    $expectedGeneration = $generation === null ? $observed["generation"] : $generation;
+    if (!roger_registry_matches($observed, $mark, $expectedGeneration, $token)) {
+        roger_lock_release($admissionLock);
+        return false;
+    }
+    $stateLock = roger_lock_acquire(roger_state_file($mark, "lock"));
+    if ($stateLock === false) {
+        roger_lock_release($admissionLock);
+        return false;
+    }
+    $registry = roger_session_registry_data($registryPath);
+    $matches = roger_registry_matches($registry, $mark, $expectedGeneration, $token);
+    if ($matches) {
+        roger_clear_session_generation_unlocked($mark, $expectedGeneration);
+        roger_file_clear($registryPath);
+    }
+    roger_lock_release($stateLock);
+    roger_lock_release($admissionLock);
+    return $matches;
+}
+
+function roger_cleanup_expired_candidate_locked($path, $observedRegistry, $now, $idleTimeout) {
+    $mark = $observedRegistry["mark"];
+    if ($mark === "") {
+        roger_file_clear($path);
+        return false;
+    }
+    $stateLock = roger_lock_acquire(roger_state_file($mark, "lock"));
+    if ($stateLock === false) return false;
+    $current = roger_session_registry_data($path);
+    clearstatcache(true, $path);
+    $currentMtime = @filemtime($path);
+    $expired = roger_registry_matches($current, $mark, $observedRegistry["generation"], $observedRegistry["token"])
+            && $currentMtime !== false && $now - $currentMtime > $idleTimeout;
+    if ($expired) {
+        roger_clear_session_generation_unlocked($mark, $current["generation"]);
+        roger_file_clear($path);
+    }
+    roger_lock_release($stateLock);
+    return $expired;
+}
+
+function roger_cleanup_expired_sessions_locked($idleTimeout) {
+    if ($idleTimeout <= 0) return;
+    $now = time();
+    foreach (glob(roger_state_dir() . "/roger_active_*") ?: array() as $path) {
+        clearstatcache(true, $path);
+        $observedMtime = @filemtime($path);
+        if ($observedMtime === false || $now - $observedMtime <= $idleTimeout) continue;
+        $registry = roger_session_registry_data($path);
+        roger_cleanup_expired_candidate_locked($path, $registry, $now, $idleTimeout);
+    }
+}
+
+function roger_cleanup_expired_sessions($idleTimeout) {
+    if ($idleTimeout <= 0) return;
+    $admissionLock = roger_lock_acquire(roger_state_dir() . "/roger_admission.lock");
+    if ($admissionLock === false) return;
+    roger_cleanup_expired_sessions_locked($idleTimeout);
+    roger_lock_release($admissionLock);
+}
+
+function roger_touch_session($mark, $generation) {
+    $path = roger_session_registry_file($mark);
+    $observed = roger_session_registry_data($path);
+    if (!roger_registry_matches($observed, $mark, $generation)) return false;
+    $stateLock = roger_lock_acquire(roger_state_file($mark, "lock"));
+    if ($stateLock === false) return false;
+    $registry = roger_session_registry_data($path);
+    $matches = roger_registry_matches($registry, $mark, $generation);
+    if ($matches && file_exists($path)) @touch($path);
+    roger_lock_release($stateLock);
+    return $matches;
+}
+
+function roger_reserve_session($mark, $maxSessions, $idleTimeout) {
+    $admissionLock = roger_lock_acquire(roger_state_dir() . "/roger_admission.lock");
+    if ($admissionLock === false) return false;
+    roger_cleanup_expired_sessions_locked($idleTimeout);
+    $path = roger_session_registry_file($mark);
+    $sessions = glob(roger_state_dir() . "/roger_active_*") ?: array();
+    $stateLock = roger_lock_acquire(roger_state_file($mark, "lock"));
+    if ($stateLock === false) {
+        roger_lock_release($admissionLock);
+        return false;
+    }
+    $registry = roger_session_registry_data($path);
+    $ok = $registry["mark"] === "" && $maxSessions > 0 && count($sessions) < $maxSessions;
+    $reservation = false;
+    if ($ok) {
+        $token = roger_new_session_identifier();
+        $generation = roger_new_session_identifier();
+        $reservation = array("token" => $token, "generation" => $generation);
+        roger_file_put($path, json_encode(array("mark" => $mark, "token" => $token, "generation" => $generation)));
+    }
+    roger_lock_release($stateLock);
+    roger_lock_release($admissionLock);
+    return $reservation;
 }
 
 function roger_lock_acquire($path) {
@@ -293,6 +505,64 @@ function roger_file_append_unlocked($path, $data) {
     fwrite($fp, roger_file_xor($path, $data, $offset));
     fflush($fp);
     fclose($fp);
+}
+
+function roger_file_size_unlocked($path) {
+    clearstatcache(true, $path);
+    $size = @filesize($path);
+    return $size === false ? 0 : max(0, intval($size));
+}
+
+function roger_file_remaining_capacity_unlocked($path, $limit, $pending = 0) {
+    if ($limit <= 0) {
+        return 0;
+    }
+    return max(0, $limit - roger_file_size_unlocked($path) - max(0, intval($pending)));
+}
+
+function roger_file_append_limit_unlocked($path, $data, $limit) {
+    $remaining = roger_file_remaining_capacity_unlocked($path, $limit);
+    if ($remaining <= 0 || $data === "") {
+        return 0;
+    }
+    $chunk = substr($data, 0, $remaining);
+    roger_file_append_unlocked($path, $chunk);
+    return strlen($chunk);
+}
+
+function roger_file_append_bounded_unlocked($path, $data, $limit) {
+    if ($data === "") {
+        return true;
+    }
+    if ($limit <= 0 || strlen($data) > roger_file_remaining_capacity_unlocked($path, $limit)) {
+        return false;
+    }
+    roger_file_append_unlocked($path, $data);
+    return true;
+}
+
+function roger_read_tcp_bounded($socket, $readfile, $lockfile, $readSize, $maxQueued) {
+    $readBuff = "";
+    while (true) {
+        $stateLock = roger_lock_acquire($lockfile);
+        if ($stateLock === false) {
+            return false;
+        }
+        $remaining = roger_file_remaining_capacity_unlocked($readfile, $maxQueued, strlen($readBuff));
+        roger_lock_release($stateLock);
+        if ($remaining <= 0) {
+            break;
+        }
+        $chunk = fread($socket, min($readSize, $remaining));
+        if ($chunk === false) {
+            return false;
+        }
+        if ($chunk === "") {
+            break;
+        }
+        $readBuff .= $chunk;
+    }
+    return $readBuff;
 }
 
 function roger_file_take($path) {
@@ -759,17 +1029,29 @@ function roger_udp_reassemble_file_unlocked($path, $data, $meta) {
     return $result;
 }
 
+function roger_format_peer($host, $port) {
+    $host = trim($host);
+    if (strpos($host, ":") !== false && substr($host, 0, 1) !== "[") {
+        $host = "[" . $host . "]";
+    }
+    return $host . ":" . $port;
+}
+
 function roger_split_peer($peer) {
     $pos = strrpos($peer, ":");
     if ($pos === false) {
         return array("", "");
     }
-    return array(substr($peer, 0, $pos), substr($peer, $pos + 1));
+    $host = substr($peer, 0, $pos);
+    if (strlen($host) >= 2 && substr($host, 0, 1) === "[" && substr($host, -1) === "]") {
+        $host = substr($host, 1, -1);
+    }
+    return array($host, substr($peer, $pos + 1));
 }
 
 function roger_udp_fragment_payload($data, $udpFragSize) {
-    if ($udpFragSize <= 0) {
-        return array();
+    if ($udpFragSize < MIN_UDP_FRAGMENT_SIZE) {
+        $udpFragSize = MIN_UDP_FRAGMENT_SIZE;
     }
     if (strlen($data) <= $udpFragSize) {
         return array(array("meta" => "", "data" => $data));
@@ -785,6 +1067,12 @@ function roger_udp_fragment_payload($data, $udpFragSize) {
 }
 
 function roger_udp_reassemble_fragment(&$buffers, $data, $meta) {
+    $now = time();
+    foreach ($buffers as $buffer_id => $entry) {
+        if (isset($entry["created"]) && $now - intval($entry["created"]) > UDP_REASSEMBLY_TTL) {
+            unset($buffers[$buffer_id]);
+        }
+    }
     if ($meta == "") {
         return array(true, $data);
     }
@@ -792,14 +1080,28 @@ function roger_udp_reassemble_fragment(&$buffers, $data, $meta) {
         return array(false, "");
     }
     $h = unpack("Nid/nindex/ncount/Ntotal", $meta);
-    if ($h["count"] < 1 || $h["index"] >= $h["count"] || $h["total"] > UDPMAXSIZE) {
+    if ($h["count"] < 1 || $h["count"] > MAX_UDP_REASSEMBLY_FRAGMENTS || $h["index"] >= $h["count"] || $h["total"] > UDPMAXSIZE || strlen($data) > $h["total"] || strlen($data) > UDPMAXSIZE) {
+        return array(false, "");
+    }
+    if ($h["count"] > 1 && strlen($data) === 0) {
         return array(false, "");
     }
     $id = strval($h["id"]);
     if (!isset($buffers[$id])) {
-        $buffers[$id] = array("count" => $h["count"], "total" => $h["total"], "chunks" => array());
+        if (count($buffers) >= MAX_UDP_REASSEMBLY_SETS) {
+            return array(false, "");
+        }
+        $buffers[$id] = array("count" => $h["count"], "total" => $h["total"], "size" => 0, "created" => $now, "chunks" => array());
     }
     if ($buffers[$id]["count"] != $h["count"] || $buffers[$id]["total"] != $h["total"]) {
+        unset($buffers[$id]);
+        return array(false, "");
+    }
+    if (isset($buffers[$id]["chunks"][$h["index"]])) {
+        $buffers[$id]["size"] -= strlen($buffers[$id]["chunks"][$h["index"]]);
+    }
+    $buffers[$id]["size"] += strlen($data);
+    if ($buffers[$id]["size"] > $h["total"] || $buffers[$id]["size"] > UDPMAXSIZE) {
         unset($buffers[$id]);
         return array(false, "");
     }
@@ -857,6 +1159,26 @@ function roger_int_setting($value, $default) {
     }
     $value = intval($value);
     return $value > 0 ? $value : $default;
+}
+
+function roger_bounded_int_setting($value, $default, $maximum) {
+    $value = roger_int_setting($value, $default);
+    return $value <= $maximum ? $value : $default;
+}
+
+function roger_udp_fragment_setting($value, $default) {
+    $value = roger_int_setting($value, $default);
+    return $value >= MIN_UDP_FRAGMENT_SIZE && $value <= MAX_UDP_FRAGMENT_SIZE ? $value : $default;
+}
+
+function roger_normalize_settings($settings) {
+    if ($settings["readbuf"] > $settings["maxread"]) {
+        $settings["readbuf"] = $settings["maxread"];
+    }
+    if ($settings["udpfrag"] > UDPMAXSIZE) {
+        $settings["udpfrag"] = UDPMAXSIZE;
+    }
+    return $settings;
 }
 
 function roger_compression_setting($value, $default) {
@@ -1007,43 +1329,43 @@ function roger_save_settings_values($settingsKey, $settings) {
 
 function roger_session_settings($settingsKey) {
     $settings = roger_load_settings_values($settingsKey);
-    return array(
-        "readbuf" => roger_int_setting(isset($settings["readbuf"]) ? $settings["readbuf"] : null, READBUF),
-        "maxread" => roger_int_setting(isset($settings["maxread"]) ? $settings["maxread"] : null, MAXREADSIZE),
-        "udpfrag" => roger_int_setting(isset($settings["udpfrag"]) ? $settings["udpfrag"] : null, UDPFRAGSIZE),
+    return roger_normalize_settings(array(
+        "readbuf" => roger_bounded_int_setting(isset($settings["readbuf"]) ? $settings["readbuf"] : null, READBUF, MAX_READ_BUFFER_SIZE),
+        "maxread" => roger_bounded_int_setting(isset($settings["maxread"]) ? $settings["maxread"] : null, MAXREADSIZE, MAX_READ_SIZE),
+        "udpfrag" => roger_udp_fragment_setting(isset($settings["udpfrag"]) ? $settings["udpfrag"] : null, UDPFRAGSIZE),
         "halfclose" => roger_bool_setting(isset($settings["halfclose"]) ? $settings["halfclose"] : null, HALF_CLOSE_MODE),
         "servercomp" => roger_compression_setting(isset($settings["servercomp"]) ? $settings["servercomp"] : null, "optimal"),
-        "serverlimit" => roger_int_setting(isset($settings["serverlimit"]) ? $settings["serverlimit"] : null, 1024),
+        "serverlimit" => roger_bounded_int_setting(isset($settings["serverlimit"]) ? $settings["serverlimit"] : null, 1024, MAX_RAW_DATA_SIZE),
         "udptimeout" => roger_int_setting(isset($settings["udptimeout"]) ? $settings["udptimeout"] : null, UDP_IDLE_TIMEOUT),
         "mode" => roger_mode_setting(isset($settings["mode"]) ? $settings["mode"] : null, "classic"),
-    );
+    ));
 }
 
 function roger_settings_from_info($info) {
     global $READBUFOPT, $MAXREADOPT, $UDPFRAGOPT, $HALFCLOSEOPT, $SERVERCOMPOPT, $SERVERLIMITOPT, $UDPTIMEOUTOPT, $MODEOPT;
-    return array(
-        "readbuf" => roger_int_setting(isset($info[$READBUFOPT]) ? $info[$READBUFOPT] : null, READBUF),
-        "maxread" => roger_int_setting(isset($info[$MAXREADOPT]) ? $info[$MAXREADOPT] : null, MAXREADSIZE),
-        "udpfrag" => roger_int_setting(isset($info[$UDPFRAGOPT]) ? $info[$UDPFRAGOPT] : null, UDPFRAGSIZE),
+    return roger_normalize_settings(array(
+        "readbuf" => roger_bounded_int_setting(isset($info[$READBUFOPT]) ? $info[$READBUFOPT] : null, READBUF, MAX_READ_BUFFER_SIZE),
+        "maxread" => roger_bounded_int_setting(isset($info[$MAXREADOPT]) ? $info[$MAXREADOPT] : null, MAXREADSIZE, MAX_READ_SIZE),
+        "udpfrag" => roger_udp_fragment_setting(isset($info[$UDPFRAGOPT]) ? $info[$UDPFRAGOPT] : null, UDPFRAGSIZE),
         "halfclose" => roger_bool_setting(isset($info[$HALFCLOSEOPT]) ? $info[$HALFCLOSEOPT] : null, HALF_CLOSE_MODE),
         "servercomp" => roger_compression_setting(isset($info[$SERVERCOMPOPT]) ? $info[$SERVERCOMPOPT] : null, "optimal"),
-        "serverlimit" => roger_int_setting(isset($info[$SERVERLIMITOPT]) ? $info[$SERVERLIMITOPT] : null, 1024),
+        "serverlimit" => roger_bounded_int_setting(isset($info[$SERVERLIMITOPT]) ? $info[$SERVERLIMITOPT] : null, 1024, MAX_RAW_DATA_SIZE),
         "udptimeout" => roger_int_setting(isset($info[$UDPTIMEOUTOPT]) ? $info[$UDPTIMEOUTOPT] : null, UDP_IDLE_TIMEOUT),
         "mode" => roger_mode_setting(isset($info[$MODEOPT]) ? $info[$MODEOPT] : null, "classic"),
-    );
+    ));
 }
 
 function roger_update_settings_from_info($current, $info) {
     global $READBUFOPT, $MAXREADOPT, $UDPFRAGOPT, $HALFCLOSEOPT, $SERVERCOMPOPT, $SERVERLIMITOPT, $UDPTIMEOUTOPT, $MODEOPT;
     $updated = $current;
     if (isset($info[$READBUFOPT])) {
-        $updated["readbuf"] = roger_int_setting($info[$READBUFOPT], $updated["readbuf"]);
+        $updated["readbuf"] = roger_bounded_int_setting($info[$READBUFOPT], $updated["readbuf"], MAX_READ_BUFFER_SIZE);
     }
     if (isset($info[$MAXREADOPT])) {
-        $updated["maxread"] = roger_int_setting($info[$MAXREADOPT], $updated["maxread"]);
+        $updated["maxread"] = roger_bounded_int_setting($info[$MAXREADOPT], $updated["maxread"], MAX_READ_SIZE);
     }
     if (isset($info[$UDPFRAGOPT])) {
-        $updated["udpfrag"] = roger_int_setting($info[$UDPFRAGOPT], $updated["udpfrag"]);
+        $updated["udpfrag"] = roger_udp_fragment_setting($info[$UDPFRAGOPT], $updated["udpfrag"]);
     }
     if (isset($info[$HALFCLOSEOPT])) {
         $updated["halfclose"] = roger_bool_setting($info[$HALFCLOSEOPT], $updated["halfclose"]);
@@ -1052,7 +1374,7 @@ function roger_update_settings_from_info($current, $info) {
         $updated["servercomp"] = roger_compression_setting($info[$SERVERCOMPOPT], $updated["servercomp"]);
     }
     if (isset($info[$SERVERLIMITOPT])) {
-        $updated["serverlimit"] = roger_int_setting($info[$SERVERLIMITOPT], $updated["serverlimit"]);
+        $updated["serverlimit"] = roger_bounded_int_setting($info[$SERVERLIMITOPT], $updated["serverlimit"], MAX_RAW_DATA_SIZE);
     }
     if (isset($info[$UDPTIMEOUTOPT])) {
         $updated["udptimeout"] = roger_int_setting($info[$UDPTIMEOUTOPT], $updated["udptimeout"]);
@@ -1060,7 +1382,7 @@ function roger_update_settings_from_info($current, $info) {
     if (isset($info[$MODEOPT])) {
         $updated["mode"] = roger_mode_setting($info[$MODEOPT], $updated["mode"]);
     }
-    return $updated;
+    return roger_normalize_settings($updated);
 }
 
 $en = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1113,33 +1435,14 @@ if (isset($info[$REDIRECTURL]) && $info[$REDIRECTURL] !== "") {
 $mark = $info[$MARK];
 $cmd = $info[$CMD];
 
-$run = "run".$mark;
-$writebuf = "writebuf".$mark;
-$readbuf = "readbuf".$mark;
-$readfile = roger_state_file($mark, "read");
-$eoffile = roger_state_file($mark, "eof");
-$runfile = roger_state_file($mark, "run");
-$lockfile = roger_state_file($mark, "lock");
-$tcpwritefile = roger_state_file($mark, "tcp_write");
-$commandfile = roger_state_file($mark, "command");
-$peerfile = roger_state_file($mark, "peer");
-$shutdownfile = roger_state_file($mark, "shutdown");
-$shutdownackfile = roger_state_file($mark, "shutdown_ack");
-$remoteeoffile = roger_state_file($mark, "remote_eof");
-$remoteeofsentfile = roger_state_file($mark, "remote_eof_sent");
-$controlfile = roger_state_file($mark, "control");
-$udpwritefile = roger_state_file($mark, "udp_write");
-$udppacketfile = roger_state_file($mark, "udp_packets");
-$udpinfile = roger_state_file($mark, "udp_in");
-$udppeerfile = roger_state_file($mark, "udp_peer");
-$udpactivityfile = roger_state_file($mark, "udp_activity");
-$packetbuf = "packetbuf".$mark;
-$command = "CMD".$mark;
-$peer = "peer".$mark;
-$shutdown = "shutdown".$mark;
-$remoteeof = "remoteeof".$mark;
-$remoteeofsent = "remoteeofsent".$mark;
-$settings = $mark;
+$registry = roger_session_registry_data(roger_session_registry_file($mark));
+$generation = $registry["mark"] === $mark ? $registry["generation"] : "";
+extract(roger_session_paths($mark, $generation), EXTR_OVERWRITE);
+
+if ($cmd !== "CONNECT" && $cmd !== "BIND" && $cmd !== "UDP") {
+    roger_touch_session($mark, $generation);
+}
+roger_cleanup_expired_sessions(TCP_IDLE_TIMEOUT);
 
 switch($cmd){
     case "CAPS":
@@ -1155,7 +1458,14 @@ switch($cmd){
         break;
     case "UPDATE_SETTINGS":
         {
-            if (file_exists(roger_settings_file($settings))) {
+            if ($registry["mark"] !== $mark) {
+                $rinfo[$STATUS] = 'FAIL';
+                $rinfo[$ERROR] = 'Session is closed';
+                break;
+            }
+            $stateLock = roger_lock_acquire($lockfile);
+            $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+            if (roger_registry_matches($currentRegistry, $mark, $generation) && file_exists(roger_settings_file($settings))) {
                 $current = roger_load_settings_values($settings);
                 $updated = roger_update_settings_from_info($current, $info);
                 roger_save_settings_values($settings, $updated);
@@ -1164,10 +1474,20 @@ switch($cmd){
                 $rinfo[$STATUS] = 'FAIL';
                 $rinfo[$ERROR] = 'Session is closed';
             }
+            roger_lock_release($stateLock);
         }
         break;
     case "CONNECT":
         {
+            $reservation = roger_reserve_session($mark, MAX_SERVER_SESSIONS, TCP_IDLE_TIMEOUT);
+            if ($reservation === false) {
+                $rinfo[$STATUS] = 'FAIL';
+                $rinfo[$ERROR] = 'Session mark already in use or server session limit reached';
+                break;
+            }
+            $reservationToken = $reservation["token"];
+            $generation = $reservation["generation"];
+            extract(roger_session_paths($mark, $generation), EXTR_OVERWRITE);
             $sessionSettings = roger_settings_from_info($info);
             roger_save_settings_values($settings, $sessionSettings);
             $sessionReadbuf = $sessionSettings["readbuf"];
@@ -1176,9 +1496,10 @@ switch($cmd){
             set_time_limit(0);
             $target = $info[$IP];
             $port = (int) $info[$PORT];
-            $res = fsockopen($target, $port, $errno, $errstr, 3);
+            $res = @stream_socket_client("tcp://" . roger_format_peer($target, $port), $errno, $errstr, 3, STREAM_CLIENT_CONNECT);
             if ($res === false)
             {
+                roger_remove_reserved_session_files($mark, $reservationToken, $generation);
                 $rinfo[$STATUS] = 'FAIL';
                 $rinfo[$ERROR] = 'Failed connecting to target';
                 break;
@@ -1187,6 +1508,14 @@ switch($cmd){
             stream_set_blocking($res, false);
             ignore_user_abort(true);
             $stateLock = roger_lock_acquire($lockfile);
+            $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+            if (!roger_registry_matches($currentRegistry, $mark, $generation, $reservationToken)) {
+                roger_lock_release($stateLock);
+                fclose($res);
+                $rinfo[$STATUS] = 'FAIL';
+                $rinfo[$ERROR] = 'Session setup cancelled';
+                break;
+            }
             roger_file_clear($readfile);
             roger_file_clear($eoffile);
             roger_file_clear($tcpwritefile);
@@ -1203,13 +1532,18 @@ switch($cmd){
             while (true)
             {
                 $stateLock = roger_lock_acquire($lockfile);
+                $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+                if (!roger_registry_matches($currentRegistry, $mark, $generation)) {
+                    roger_lock_release($stateLock);
+                    break;
+                }
                 $running = roger_file_bool_unlocked($runfile);
                 $shutdownWrite = roger_file_take_bool_unlocked($shutdownfile);
                 $remoteEof = roger_file_bool_unlocked($remoteeoffile);
                 $writeBuff = roger_file_take_unlocked($tcpwritefile);
                 $hasWrite = $writeBuff != "";
                 roger_lock_release($stateLock);
-                if (!$running) {
+                if (!$running && !$hasWrite) {
                     break;
                 }
                 if (!$hasWrite) {
@@ -1217,6 +1551,7 @@ switch($cmd){
                 }
 
                 $readBuff = "";
+                if ($writeBuff != "") roger_touch_session($mark, $generation);
                 if ($writeBuff != "" && roger_write_all($res, $writeBuff) === false) {
                     $stateLock = roger_lock_acquire($lockfile);
                     roger_file_put_bool_unlocked($runfile, false);
@@ -1240,19 +1575,18 @@ switch($cmd){
                 stream_set_blocking($res, false);
                 $markRemoteEof = false;
                 if (!$remoteEof) {
-                    while (($o = fread($res, $sessionReadbuf)) !== false && $o !== "") {
-                        if($o === false)
-                        {
-                            $stateLock = roger_lock_acquire($lockfile);
-                            roger_file_put_bool_unlocked($runfile, false);
-                            roger_control_update_unlocked($controlfile, array("run" => false));
-                            roger_lock_release($stateLock);
-                            return;
-                        }
-                        $readBuff .= $o;
-                        if ( strlen($readBuff) > $sessionMaxread ) {
-                            break;
-                        }
+                    $readResult = roger_read_tcp_bounded($res, $readfile, $lockfile, $sessionReadbuf, $sessionMaxread);
+                    if ($readResult === false)
+                    {
+                        $stateLock = roger_lock_acquire($lockfile);
+                        roger_file_put_bool_unlocked($runfile, false);
+                        roger_control_update_unlocked($controlfile, array("run" => false));
+                        roger_lock_release($stateLock);
+                        return;
+                    }
+                    $readBuff = $readResult;
+                    if ($readBuff !== "") {
+                        roger_touch_session($mark, $generation);
                     }
                     if (feof($res)) {
                         $markRemoteEof = true;
@@ -1261,18 +1595,18 @@ switch($cmd){
                 if (strlen($readBuff) > 0 || $markRemoteEof){
                     $stateLock = roger_lock_acquire($lockfile);
                     if (strlen($readBuff) > 0) {
-                        roger_file_append_unlocked($readfile, $readBuff);
+                        roger_file_append_limit_unlocked($readfile, $readBuff, $sessionMaxread);
                     }
                     $deferFullClose = $markRemoteEof && !$sessionHalfClose && strlen($readBuff) == 0 && $hasWrite;
-                    if ($markRemoteEof && !$deferFullClose) {
-                        roger_file_append_unlocked($eoffile, "1");
-                        roger_file_put_bool_unlocked($remoteeoffile, true);
-                        roger_control_update_unlocked($controlfile, array("remote_eof" => true));
-                        if (!$sessionHalfClose && strlen($readBuff) == 0) {
-                            roger_file_put_bool_unlocked($runfile, false);
-                            roger_control_update_unlocked($controlfile, array("run" => false));
-                        }
-                    }
+	                    if ($markRemoteEof && !$deferFullClose) {
+	                        roger_file_append_unlocked($eoffile, "1");
+	                        roger_file_put_bool_unlocked($remoteeoffile, true);
+	                        roger_control_update_unlocked($controlfile, array("remote_eof" => true));
+	                        if (!$sessionHalfClose) {
+	                            roger_file_put_bool_unlocked($runfile, false);
+	                            roger_control_update_unlocked($controlfile, array("run" => false));
+	                        }
+	                    }
                     roger_lock_release($stateLock);
                 }
             }
@@ -1282,6 +1616,15 @@ switch($cmd){
         break;
     case "BIND":
         {
+            $reservation = roger_reserve_session($mark, MAX_SERVER_SESSIONS, TCP_IDLE_TIMEOUT);
+            if ($reservation === false) {
+                $rinfo[$STATUS] = 'FAIL';
+                $rinfo[$ERROR] = 'Session mark already in use or server session limit reached';
+                break;
+            }
+            $reservationToken = $reservation["token"];
+            $generation = $reservation["generation"];
+            extract(roger_session_paths($mark, $generation), EXTR_OVERWRITE);
             $sessionSettings = roger_settings_from_info($info);
             roger_save_settings_values($settings, $sessionSettings);
             $sessionReadbuf = $sessionSettings["readbuf"];
@@ -1291,14 +1634,23 @@ switch($cmd){
             $address = $info[$IP];
             $port = $info[$PORT];
             
-            $server_socket = stream_socket_server("tcp://" . $address . ":" . $port, $errno, $errstr);
+            $server_socket = stream_socket_server("tcp://" . roger_format_peer($address, $port), $errno, $errstr);
             if (!$server_socket) {
+               roger_remove_reserved_session_files($mark, $reservationToken, $generation);
                $rinfo[$STATUS] = 'FAIL';
                $rinfo[$ERROR] = "Could not create socket|CODE:" . $errno . "|MSG:" . $errstr;
                break;
             }
             ignore_user_abort(true);
             $stateLock = roger_lock_acquire($lockfile);
+            $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+            if (!roger_registry_matches($currentRegistry, $mark, $generation, $reservationToken)) {
+                roger_lock_release($stateLock);
+                fclose($server_socket);
+                $rinfo[$STATUS] = 'FAIL';
+                $rinfo[$ERROR] = 'Session setup cancelled';
+                break;
+            }
             roger_file_clear($readfile);
             roger_file_clear($eoffile);
             roger_file_clear($tcpwritefile);
@@ -1315,9 +1667,14 @@ switch($cmd){
             $client_socket = false;
             while (true) {
                 $stateLock = roger_lock_acquire($lockfile);
+                $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+                if (!roger_registry_matches($currentRegistry, $mark, $generation)) {
+                    roger_lock_release($stateLock);
+                    break;
+                }
                 $running = roger_file_bool_unlocked($runfile);
                 roger_lock_release($stateLock);
-                if (!$running) {
+                if (!$running && !$hasWrite) {
                     break;
                 }
                 $client_socket = @stream_socket_accept($server_socket, 1);
@@ -1335,7 +1692,8 @@ switch($cmd){
             $client_ip = stream_socket_get_name($client_socket, true);
 
             $stateLock = roger_lock_acquire($lockfile);
-            $running = roger_file_bool_unlocked($runfile);
+            $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+            $running = roger_registry_matches($currentRegistry, $mark, $generation) && roger_file_bool_unlocked($runfile);
             if (!$running) {
                 roger_lock_release($stateLock);
                 fclose($client_socket);
@@ -1350,13 +1708,18 @@ switch($cmd){
 
             while (true) {
                 $stateLock = roger_lock_acquire($lockfile);
+                $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+                if (!roger_registry_matches($currentRegistry, $mark, $generation)) {
+                    roger_lock_release($stateLock);
+                    break;
+                }
                 $running = roger_file_bool_unlocked($runfile);
                 $shutdownWrite = roger_file_take_bool_unlocked($shutdownfile);
                 $remoteEof = roger_file_bool_unlocked($remoteeoffile);
                 $writeBuff = roger_file_take_unlocked($tcpwritefile);
                 $hasWrite = $writeBuff != "";
                 roger_lock_release($stateLock);
-                if (!$running) {
+                if (!$running && !$hasWrite) {
                     break;
                 }
 
@@ -1381,6 +1744,7 @@ switch($cmd){
                 }
         
                 $readBuff = "";
+                if ($writeBuff != "") roger_touch_session($mark, $generation);
                 if ($writeBuff != "" && roger_write_all($client_socket, $writeBuff) === false) {
                     $stateLock = roger_lock_acquire($lockfile);
                     roger_file_put_bool_unlocked($runfile, false);
@@ -1403,18 +1767,19 @@ switch($cmd){
                 }
                 $markRemoteEof = false;
                 if (!$remoteEof) {
-                    while (($o = fread($client_socket, $sessionReadbuf)) !== false && $o !== "") {
-                        if($o === false)
-                        {
-                            $stateLock = roger_lock_acquire($lockfile);
-                            roger_file_put_bool_unlocked($runfile, false);
-                            roger_control_update_unlocked($controlfile, array("run" => false));
-                            roger_lock_release($stateLock);
-                            break;
-                        }
-                        $readBuff .= $o;
-                        if ( strlen($readBuff) > $sessionMaxread ) {
-                            break;
+                    $readResult = roger_read_tcp_bounded($client_socket, $readfile, $lockfile, $sessionReadbuf, $sessionMaxread);
+                    if ($readResult === false)
+                    {
+                        $stateLock = roger_lock_acquire($lockfile);
+                        roger_file_put_bool_unlocked($runfile, false);
+                        roger_control_update_unlocked($controlfile, array("run" => false));
+                        roger_lock_release($stateLock);
+                    }
+                    else
+                    {
+                        $readBuff = $readResult;
+                        if ($readBuff !== "") {
+                            roger_touch_session($mark, $generation);
                         }
                     }
                     if (feof($client_socket)) {
@@ -1424,7 +1789,7 @@ switch($cmd){
                 if (strlen($readBuff) > 0 || $markRemoteEof){
                     $stateLock = roger_lock_acquire($lockfile);
                     if (strlen($readBuff) > 0) {
-                        roger_file_append_unlocked($readfile, $readBuff);
+                        roger_file_append_limit_unlocked($readfile, $readBuff, $sessionMaxread);
                     }
                     $deferFullClose = $markRemoteEof && !$sessionHalfClose && strlen($readBuff) == 0 && $hasWrite;
                     if ($markRemoteEof && !$deferFullClose) {
@@ -1464,6 +1829,15 @@ switch($cmd){
         break;
     case "UDP":
         {
+            $reservation = roger_reserve_session($mark, MAX_SERVER_SESSIONS, TCP_IDLE_TIMEOUT);
+            if ($reservation === false) {
+                $rinfo[$STATUS] = 'FAIL';
+                $rinfo[$ERROR] = 'Session mark already in use or server session limit reached';
+                break;
+            }
+            $reservationToken = $reservation["token"];
+            $generation = $reservation["generation"];
+            extract(roger_session_paths($mark, $generation), EXTR_OVERWRITE);
             $sessionSettings = roger_settings_from_info($info);
             roger_save_settings_values($settings, $sessionSettings);
             $sessionMaxread = $sessionSettings["maxread"];
@@ -1472,9 +1846,10 @@ switch($cmd){
             set_time_limit(0);
             $address = $info[$IP];
             $port = $info[$PORT];
-            $socket = stream_socket_server("udp://".$address.":".$port, $errno, $errstr, STREAM_SERVER_BIND);
+            $socket = stream_socket_server("udp://" . roger_format_peer($address, $port), $errno, $errstr, STREAM_SERVER_BIND);
             if ($socket === false) 
             {
+                roger_remove_reserved_session_files($mark, $reservationToken, $generation);
                 $rinfo[$STATUS] = 'FAIL';
                 $rinfo[$ERROR] = "Could not create socket|CODE:" . $errno . "|MSG:" . $errstr;
                 break;
@@ -1484,6 +1859,14 @@ switch($cmd){
             ignore_user_abort(true);
 
             $stateLock = roger_lock_acquire($lockfile);
+            $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+            if (!roger_registry_matches($currentRegistry, $mark, $generation, $reservationToken)) {
+                roger_lock_release($stateLock);
+                fclose($socket);
+                $rinfo[$STATUS] = 'FAIL';
+                $rinfo[$ERROR] = 'Session setup cancelled';
+                break;
+            }
             roger_file_put_bool_unlocked($runfile, true);
             roger_file_put_unlocked($commandfile, "UDP");
             roger_file_put_unlocked($peerfile, "");
@@ -1498,11 +1881,17 @@ switch($cmd){
             while (true)
             {
                 $stateLock = roger_lock_acquire($lockfile);
+                $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+                if (!roger_registry_matches($currentRegistry, $mark, $generation)) {
+                    roger_lock_release($stateLock);
+                    break;
+                }
                 $running = roger_file_bool_unlocked($runfile);
-                $hasWrite = file_exists($udpwritefile) && filesize($udpwritefile) > 0;
-                $writePeer = roger_file_get_unlocked($udppeerfile, "");
+                $writePacket = roger_udp_queue_take_unlocked($udpwritefile);
+                $hasWrite = $writePacket !== null;
+                $writePeer = $hasWrite ? $writePacket["peer"] : "";
                 $lastActivity = intval(roger_file_get_unlocked($udpactivityfile, strval(time())));
-                $writeBuff = roger_file_take_unlocked($udpwritefile);
+                $writeBuff = $hasWrite ? $writePacket["data"] : "";
                 roger_lock_release($stateLock);
                 if (!$running) {
                     break;
@@ -1519,8 +1908,9 @@ switch($cmd){
                 }
 
                 $readBuff = "";
-                if ($writeBuff != "")
+                if ($hasWrite)
                 {
+                    roger_touch_session($mark, $generation);
                     stream_set_blocking($socket, false);
                     $i = stream_socket_sendto($socket, $writeBuff, 0, $writePeer);
                     if($i === false)
@@ -1538,6 +1928,7 @@ switch($cmd){
                 stream_set_blocking($socket, false);
                 while (($res = stream_socket_recvfrom($socket, 65497, 0, $packetPeer)) !== false && $res !== "")
                 {
+                    roger_touch_session($mark, $generation);
                     if($res === false)
                     {
                         $stateLock = roger_lock_acquire($lockfile);
@@ -1561,31 +1952,23 @@ switch($cmd){
         break;
     case "DISCONNECT":
         {
-            $stateLock = roger_lock_acquire($lockfile);
-            roger_file_clear($readfile);
-            roger_file_clear($eoffile);
-            roger_file_clear($runfile);
-            roger_file_clear($tcpwritefile);
-            roger_file_clear($commandfile);
-            roger_file_clear($peerfile);
-            roger_file_clear($shutdownfile);
-            roger_file_clear($shutdownackfile);
-            roger_file_clear($remoteeoffile);
-            roger_file_clear($remoteeofsentfile);
-            roger_file_clear($udpwritefile);
-            roger_file_clear($udppacketfile);
-            roger_file_clear($udpinfile);
-            roger_file_clear($udppeerfile);
-            roger_file_clear($udpactivityfile);
-            roger_file_clear($controlfile);
-            roger_lock_release($stateLock);
+            roger_remove_session_files($mark, $generation);
+            $rinfo[$STATUS] = 'OK';
         }
         break;
     case "CHECK": 
         {
+            if ($registry["mark"] !== $mark) {
+                $rinfo[$STATUS] = 'OK';
+                $rinfo[$IP] = "";
+                $rinfo[$PORT] = "";
+                break;
+            }
             $stateLock = roger_lock_acquire($lockfile);
-            $commandValue = roger_file_get_unlocked($commandfile, "");
-            $address = $commandValue == "UDP" ? roger_file_get_unlocked($udppeerfile, "") : roger_file_get_unlocked($peerfile, "");
+            $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+            $currentGeneration = roger_registry_matches($currentRegistry, $mark, $generation);
+            $commandValue = $currentGeneration ? roger_file_get_unlocked($commandfile, "") : "";
+            $address = $commandValue == "UDP" ? roger_file_get_unlocked($udppeerfile, "") : ($currentGeneration ? roger_file_get_unlocked($peerfile, "") : "");
             roger_lock_release($stateLock);
             $rinfo[$STATUS] = 'OK';
             $rinfo[$IP] = "";
@@ -1610,8 +1993,21 @@ switch($cmd){
             $sessionHalfClose = $responseSettings["halfclose"];
             $sessionMaxread = $responseSettings["maxread"];
 
+            if ($registry["mark"] !== $mark) {
+                $frame = array($STATUS => "FAIL", $ERROR => "Session is closed");
+                roger_stream_write($frame, $responseSettings["servercomp"], $responseSettings["serverlimit"], $en, $de);
+                exit;
+            }
+
             while (true) {
                 $stateLock = roger_lock_acquire($lockfile);
+                $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+                if (!roger_registry_matches($currentRegistry, $mark, $generation)) {
+                    roger_lock_release($stateLock);
+                    $frame = array($STATUS => "FAIL", $ERROR => "Session is closed");
+                    roger_stream_write($frame, $responseSettings["servercomp"], $responseSettings["serverlimit"], $en, $de);
+                    break;
+                }
                 $controlState = roger_control_state_unlocked($controlfile);
                 $running = $controlState["run"];
                 $commandValue = $controlState["command"];
@@ -1713,7 +2109,19 @@ switch($cmd){
         break;
     case "READ":
         {
+            if ($registry["mark"] !== $mark) {
+                $rinfo[$STATUS] = 'FAIL';
+                $rinfo[$ERROR] = 'Session is closed';
+                break;
+            }
             $stateLock = roger_lock_acquire($lockfile);
+            $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+            if (!roger_registry_matches($currentRegistry, $mark, $generation)) {
+                roger_lock_release($stateLock);
+                $rinfo[$STATUS] = 'FAIL';
+                $rinfo[$ERROR] = 'Session is closed';
+                break;
+            }
             $controlState = roger_control_state_unlocked($controlfile);
             $readBuffer = roger_file_take_unlocked($readfile);
             $running = $controlState["run"];
@@ -1759,29 +2167,38 @@ switch($cmd){
         }
         break;
     case "FORWARD": {
+            if ($registry["mark"] !== $mark) {
+                $rinfo[$STATUS] = 'FAIL';
+                $rinfo[$ERROR] = 'Session is closed';
+                break;
+            }
             $stateLock = roger_lock_acquire($lockfile);
-            $running = roger_file_bool_unlocked($runfile);
+            $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+            $running = roger_registry_matches($currentRegistry, $mark, $generation) && roger_file_bool_unlocked($runfile);
             if(!$running){
                 roger_lock_release($stateLock);
                 $rinfo[$STATUS] = 'FAIL';
                 $rinfo[$ERROR] = 'Session is closed';
                 break;
             }
-            $rawPostData = $info[$DATA];
-            if ($rawPostData) {
+            if (array_key_exists($DATA, $info)) {
+                $rawPostData = $info[$DATA];
                 $commandValue = roger_file_get_unlocked($commandfile, "");
                 if ($commandValue == "UDP") {
-                    $udpPeer = $info[$IP] . ":" . $info[$PORT];
+                    $udpPeer = roger_format_peer($info[$IP], $info[$PORT]);
                     roger_file_put_unlocked($udppeerfile, $udpPeer);
                     roger_control_update_unlocked($controlfile, array("peer" => $udpPeer));
                     $meta = isset($info[$UDPFRAG]) ? $info[$UDPFRAG] : "";
                     roger_file_put_unlocked($udpactivityfile, strval(time()));
                     list($complete, $packetData) = roger_udp_reassemble_file_unlocked($udpinfile, $rawPostData, $meta);
-                    if ($complete && $packetData !== "") {
-                        roger_file_append_unlocked($udpwritefile, $packetData);
+                    if ($complete) {
+                        roger_file_append_unlocked($udpwritefile, roger_udp_queue_pack($packetData, "", $udpPeer));
                     }
-                } else {
-                    roger_file_append_unlocked($tcpwritefile, $rawPostData);
+                } else if (!roger_file_append_bounded_unlocked($tcpwritefile, $rawPostData, MAX_TCP_WRITE_QUEUE_SIZE)) {
+                    roger_lock_release($stateLock);
+                    $rinfo[$STATUS] = 'FAIL';
+                    $rinfo[$ERROR] = 'TCP write queue limit exceeded';
+                    break;
                 }
                 roger_lock_release($stateLock);
                 $rinfo[$STATUS] = 'OK';
@@ -1794,15 +2211,14 @@ switch($cmd){
         }
         break;
     case "SHUT_WR": {
-            $sessionSettings = roger_session_settings($settings);
-            $controlState = roger_control_state($controlfile);
-            if (!$sessionSettings["halfclose"] && !$controlState["halfclose"]) {
+            if ($registry["mark"] !== $mark) {
                 $rinfo[$STATUS] = 'FAIL';
-                $rinfo[$ERROR] = 'Half-close mode is disabled';
+                $rinfo[$ERROR] = 'Session is closed';
                 break;
             }
             $stateLock = roger_lock_acquire($lockfile);
-            $running = roger_file_bool_unlocked($runfile);
+            $currentRegistry = roger_session_registry_data(roger_session_registry_file($mark));
+            $running = roger_registry_matches($currentRegistry, $mark, $generation) && roger_file_bool_unlocked($runfile);
             if ($running) {
                 roger_file_put_bool_unlocked($shutdownackfile, false);
                 roger_file_put_bool_unlocked($shutdownfile, true);

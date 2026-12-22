@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"net"
 	"net/http"
 	"strconv"
@@ -9,7 +10,16 @@ import (
 	"time"
 )
 
-const version = "1.0"
+const version = "1.1"
+
+const (
+	maxConfiguredReadBuffer   = 1024 * 1024
+	maxConfiguredReadSize     = 1024 * 1024
+	maxConfiguredUDPFragment  = 65507
+	maxConfiguredUDPSize      = 1024 * 1024
+	maxConfiguredUDPFragments = 4096
+	minConfiguredUDPFragment  = (maxConfiguredUDPFragment + maxConfiguredUDPFragments - 1) / maxConfiguredUDPFragments
+)
 
 const (
 	socksVersion  = 0x05
@@ -110,6 +120,7 @@ type config struct {
 	socksUser          string
 	socksHash          string
 	proxy              string
+	effectiveProxy     bool
 	skipTLSVerify      bool
 	cookie             string
 	forceRedirect      bool
@@ -127,15 +138,17 @@ type config struct {
 }
 
 type generateConfig struct {
-	key             string
-	outDir          string
-	camouflageFile  string
-	httpCode        int
-	requestTemplate string
-	readBuf         int
-	maxReadSize     int
-	udpFragSize     int
-	udpMaxSize      int
+	key               string
+	outDir            string
+	camouflageFile    string
+	httpCode          int
+	requestTemplate   string
+	readBuf           int
+	maxReadSize       int
+	udpFragSize       int
+	udpMaxSize        int
+	tcpIdleTimeout    int
+	maxServerSessions int
 }
 
 type codec struct {
@@ -153,15 +166,25 @@ type client struct {
 	headers         http.Header
 	serverVer       string
 	connectionSlots chan struct{}
+	lookupIP        func(string) ([]net.IP, error)
+}
+
+func (c *client) acquireConnection() {
+	c.connectionSlots <- struct{}{}
+}
+
+func (c *client) releaseConnection() {
+	<-c.connectionSlots
 }
 
 type session struct {
-	client *client
-	local  net.Conn
-	cmd    string
-	mark   string
-	target string
-	port   int
+	client      *client
+	local       net.Conn
+	localReader *bufio.Reader
+	cmd         string
+	mark        string
+	target      string
+	port        int
 
 	closed       chan struct{}
 	closeOnce    sync.Once
@@ -191,6 +214,7 @@ type udpReasmEntry struct {
 	count   int
 	total   uint32
 	created time.Time
+	size    int
 	parts   map[uint16][]byte
 }
 

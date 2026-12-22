@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -25,7 +26,6 @@ func parseFlags() *config {
 		}
 		cfg.configPath = configPath
 	}
-	urls = append(urls, cfg.urls...)
 	headers = append(headers, cfg.headers...)
 	redirectURLs = append(redirectURLs, cfg.redirectURLs...)
 	phpConnectTimeoutSeconds := cfg.phpConnectTimeout.Seconds()
@@ -38,7 +38,7 @@ func parseFlags() *config {
 	fs.Usage = func() {
 		printUsage(fs, fmt.Sprintf("Roger Go client %s\n\nGenerate templates:\n  %s generate [options]", version, fs.Name()), []optionHelp{
 			{[]string{"--config"}, "load options from YAML config file", cfg.configPath},
-			{[]string{"-u", "--url"}, "tunnel URL, can be repeated", []string(urls)},
+			{[]string{"-u", "--url"}, "single tunnel gateway URL", cfg.urls},
 			{[]string{"-r", "--redirect-url"}, "redirect URL, can be repeated", []string(redirectURLs)},
 			{[]string{"-H", "--header"}, "custom HTTP header, can be repeated", []string(headers)},
 			{[]string{"-k", "--key"}, "connection key", cfg.key},
@@ -87,8 +87,8 @@ func parseFlags() *config {
 		})
 	}
 	fs.StringVar(&cfg.configPath, "config", cfg.configPath, "load options from YAML config file")
-	fs.Var(&urls, "u", "tunnel URL, can be repeated")
-	fs.Var(&urls, "url", "tunnel URL, can be repeated")
+	fs.Var(&urls, "u", "single tunnel gateway URL")
+	fs.Var(&urls, "url", "single tunnel gateway URL")
 	fs.Var(&redirectURLs, "r", "redirect URL, can be repeated")
 	fs.Var(&redirectURLs, "redirect-url", "redirect URL, can be repeated")
 	fs.Var(&headers, "H", "custom HTTP header, can be repeated")
@@ -152,12 +152,18 @@ func parseFlags() *config {
 	if cliVerbose > 0 {
 		cfg.verbose = int(cliVerbose)
 	}
-	cfg.urls = urls
+	if len(urls) > 0 {
+		cfg.urls = append([]string(nil), urls...)
+	}
+	if err := validateTunnelURLs(cfg.urls); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	cfg.headers = headers
 	cfg.redirectURLs = redirectURLs
-	cfg.readBuf = readBufKB * 1024
-	cfg.maxReadSize = maxReadSizeKB * 1024
-	cfg.udpMaxSize = udpMaxSizeKB * 1024
+	cfg.readBuf = kilobytesToBytes(readBufKB)
+	cfg.maxReadSize = kilobytesToBytes(maxReadSizeKB)
+	cfg.udpMaxSize = kilobytesToBytes(udpMaxSizeKB)
 	cfg.phpConnectTimeout = time.Duration(phpConnectTimeoutSeconds * float64(time.Second))
 	cfg.readInterval = time.Duration(readIntervalMS) * time.Millisecond
 	cfg.writeInterval = time.Duration(writeIntervalMS) * time.Millisecond
@@ -192,20 +198,8 @@ func parseFlags() *config {
 		fmt.Fprintln(os.Stderr, "--port must be between 1 and 65535")
 		os.Exit(2)
 	}
-	if cfg.readBuf <= 0 {
-		fmt.Fprintln(os.Stderr, "--read-buff must be greater than zero")
-		os.Exit(2)
-	}
-	if cfg.maxReadSize <= 0 {
-		fmt.Fprintln(os.Stderr, "--max-read-size must be greater than zero")
-		os.Exit(2)
-	}
-	if cfg.udpFragSize <= 0 {
-		fmt.Fprintln(os.Stderr, "--udp-frag-size must be greater than zero")
-		os.Exit(2)
-	}
-	if cfg.udpMaxSize <= 0 {
-		fmt.Fprintln(os.Stderr, "--udp-max-size must be greater than zero")
+	if err := validateClientSizes(cfg); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	if cfg.udpTimeout <= 0 {
@@ -240,15 +234,16 @@ func parseFlags() *config {
 	} else if cfg.mode == "auto" {
 		cfg.httpVersion = "auto"
 	}
+	cfg.effectiveProxy = effectiveProxyConfigured(cfg)
 	if cfg.proxy != "" {
 		if _, err := url.Parse(cfg.proxy); err != nil {
 			fmt.Fprintf(os.Stderr, "invalid --proxy: %v\n", err)
 			os.Exit(2)
 		}
-		if cfg.mode != "auto" && !proxyCompatibleTransportMode(cfg.mode) {
-			fmt.Fprintf(os.Stderr, "--mode %s cannot run with --proxy because this client transport would bypass the proxy\n", cfg.mode)
-			os.Exit(2)
-		}
+	}
+	if cfg.effectiveProxy && cfg.mode != "auto" && !proxyCompatibleTransportMode(cfg.mode) {
+		fmt.Fprintf(os.Stderr, "--mode %s cannot run with proxy settings because this client transport would bypass the proxy\n", cfg.mode)
+		os.Exit(2)
 	}
 	if cfg.target != "" {
 		if _, _, err := net.SplitHostPort(cfg.target); err != nil {
@@ -316,6 +311,54 @@ func parseFlags() *config {
 		}
 	}
 	return cfg
+}
+
+func validateTunnelURLs(urls []string) error {
+	if len(urls) > 1 {
+		return fmt.Errorf("-u/--url may only be specified once; use repeated -r/--redirect-url options for load-balanced backends")
+	}
+	return nil
+}
+
+func kilobytesToBytes(value int) int {
+	maxInt := int(^uint(0) >> 1)
+	minInt := -maxInt - 1
+	if value > maxInt/1024 {
+		return maxInt
+	}
+	if value < minInt/1024 {
+		return minInt
+	}
+	return value * 1024
+}
+
+func validateClientSizes(cfg *config) error {
+	switch {
+	case cfg.readBuf <= 0:
+		return fmt.Errorf("--read-buff must be greater than zero")
+	case cfg.readBuf > maxConfiguredReadBuffer:
+		return fmt.Errorf("--read-buff must not exceed %d KB", maxConfiguredReadBuffer/1024)
+	case cfg.maxReadSize <= 0:
+		return fmt.Errorf("--max-read-size must be greater than zero")
+	case cfg.maxReadSize > maxConfiguredReadSize:
+		return fmt.Errorf("--max-read-size must not exceed %d KB", maxConfiguredReadSize/1024)
+	case cfg.readBuf > cfg.maxReadSize:
+		return fmt.Errorf("--read-buff must not exceed --max-read-size")
+	case cfg.udpFragSize <= 0:
+		return fmt.Errorf("--udp-frag-size must be greater than zero")
+	case cfg.udpFragSize < minConfiguredUDPFragment:
+		return fmt.Errorf("--udp-frag-size must be at least %d bytes to keep a maximum UDP datagram within %d fragments", minConfiguredUDPFragment, maxConfiguredUDPFragments)
+	case cfg.udpFragSize > maxConfiguredUDPFragment:
+		return fmt.Errorf("--udp-frag-size must not exceed %d bytes", maxConfiguredUDPFragment)
+	case cfg.udpMaxSize <= 0:
+		return fmt.Errorf("--udp-max-size must be greater than zero")
+	case cfg.udpMaxSize > maxConfiguredUDPSize:
+		return fmt.Errorf("--udp-max-size must not exceed %d KB", maxConfiguredUDPSize/1024)
+	case cfg.udpFragSize > cfg.udpMaxSize:
+		return fmt.Errorf("--udp-frag-size must not exceed --udp-max-size")
+	default:
+		return nil
+	}
 }
 
 func defaultConfig() *config {
@@ -401,6 +444,23 @@ func proxyCompatibleTransportMode(mode string) bool {
 	}
 }
 
+func effectiveProxyConfigured(cfg *config) bool {
+	if cfg.proxy != "" {
+		return true
+	}
+	for _, rawURL := range cfg.urls {
+		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+		if err != nil {
+			continue
+		}
+		proxyURL, err := http.ProxyFromEnvironment(req)
+		if err == nil && proxyURL != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func expandVerbosityArgs(args []string) []string {
 	out := make([]string, 0, len(args))
 	for _, arg := range args {
@@ -417,11 +477,46 @@ func expandVerbosityArgs(args []string) []string {
 
 func parseConfigScalar(value string) string {
 	value = strings.TrimSpace(value)
-	value = strings.Trim(value, "\"'")
+	if len(value) >= 2 {
+		if (value[0] == '"' && value[len(value)-1] == '"') || (value[0] == '\'' && value[len(value)-1] == '\'') {
+			value = value[1 : len(value)-1]
+		}
+	}
 	if value == "null" || value == "~" {
 		return ""
 	}
 	return value
+}
+
+func stripConfigComment(line string) string {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i, r := range line {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble && r == '\\' {
+			escaped = true
+			continue
+		}
+		switch r {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '#':
+			if !inSingle && !inDouble {
+				return line[:i]
+			}
+		}
+	}
+	return line
 }
 
 func applyConfigFile(cfg *config, path string, section string) error {
@@ -431,8 +526,34 @@ func applyConfigFile(cfg *config, path string, section string) error {
 	}
 	current := ""
 	listKey := ""
+	commonURL := ""
+	sectionURL := ""
+	commonURLSet := false
+	sectionURLSet := false
+
+	applyValue := func(key, value string) error {
+		if strings.ReplaceAll(key, "-", "_") != "url" || value == "" {
+			applyConfigValue(cfg, key, value)
+			return nil
+		}
+		if current == section {
+			if sectionURLSet {
+				return fmt.Errorf("config section %q may specify only one URL", section)
+			}
+			sectionURL = value
+			sectionURLSet = true
+			return nil
+		}
+		if commonURLSet {
+			return fmt.Errorf("config section %q may specify only one URL", "common")
+		}
+		commonURL = value
+		commonURLSet = true
+		return nil
+	}
+
 	for _, rawLine := range strings.Split(string(data), "\n") {
-		line := strings.SplitN(rawLine, "#", 2)[0]
+		line := stripConfigComment(rawLine)
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
@@ -447,7 +568,9 @@ func applyConfigFile(cfg *config, path string, section string) error {
 			continue
 		}
 		if strings.HasPrefix(trimmed, "- ") && listKey != "" {
-			applyConfigValue(cfg, listKey, parseConfigScalar(strings.TrimPrefix(trimmed, "- ")))
+			if err := applyValue(listKey, parseConfigScalar(strings.TrimPrefix(trimmed, "- "))); err != nil {
+				return err
+			}
 			continue
 		}
 		key, value, ok := strings.Cut(trimmed, ":")
@@ -470,11 +593,20 @@ func applyConfigFile(cfg *config, path string, section string) error {
 				continue
 			}
 			for _, item := range strings.Split(inner, ",") {
-				applyConfigValue(cfg, key, parseConfigScalar(item))
+				if err := applyValue(key, parseConfigScalar(item)); err != nil {
+					return err
+				}
 			}
 			continue
 		}
-		applyConfigValue(cfg, key, parseConfigScalar(value))
+		if err := applyValue(key, parseConfigScalar(value)); err != nil {
+			return err
+		}
+	}
+	if sectionURLSet {
+		cfg.urls = []string{sectionURL}
+	} else if commonURLSet {
+		cfg.urls = []string{commonURL}
 	}
 	return nil
 }
@@ -537,13 +669,13 @@ func applyConfigValue(cfg *config, key, value string) {
 	case "local_dns":
 		cfg.localDNS = parseBool(value)
 	case "read_buff":
-		cfg.readBuf = atoiDefault(value, cfg.readBuf/1024) * 1024
+		cfg.readBuf = kilobytesToBytes(atoiDefault(value, cfg.readBuf/1024))
 	case "max_read_size":
-		cfg.maxReadSize = atoiDefault(value, cfg.maxReadSize/1024) * 1024
+		cfg.maxReadSize = kilobytesToBytes(atoiDefault(value, cfg.maxReadSize/1024))
 	case "udp_frag_size":
 		cfg.udpFragSize = atoiDefault(value, cfg.udpFragSize)
 	case "udp_max_size":
-		cfg.udpMaxSize = atoiDefault(value, cfg.udpMaxSize/1024) * 1024
+		cfg.udpMaxSize = kilobytesToBytes(atoiDefault(value, cfg.udpMaxSize/1024))
 	case "udp_timeout":
 		cfg.udpTimeout = atoiDefault(value, cfg.udpTimeout)
 	case "mode":

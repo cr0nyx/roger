@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -48,8 +49,8 @@ generate:
 	if cfg.key != "from-config" {
 		t.Fatalf("key = %q", cfg.key)
 	}
-	if !reflect.DeepEqual(cfg.urls, []string{"https://one.example/tunnel", "https://two.example/tunnel"}) {
-		t.Fatalf("urls = %#v", cfg.urls)
+	if !reflect.DeepEqual(cfg.urls, []string{"https://two.example/tunnel"}) {
+		t.Fatalf("connect URL should override the common URL, got %#v", cfg.urls)
 	}
 	if !reflect.DeepEqual(cfg.headers, []string{"X-One: 1", "X-Two: 2"}) {
 		t.Fatalf("headers = %#v", cfg.headers)
@@ -77,6 +78,52 @@ generate:
 	}
 }
 
+func TestConfigFileRejectsMultipleTunnelURLsInOneSection(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	data := []byte(`
+connect:
+  url:
+    - https://one.example/tunnel
+    - https://two.example/tunnel
+`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg := defaultConfig()
+	if err := applyConfigFile(cfg, path, "connect"); err == nil {
+		t.Fatal("multiple tunnel URLs in one config section were accepted")
+	}
+}
+
+func TestGenerateConfigPreservesQuotedHash(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	data := []byte(`
+common:
+  key: "abc#def"
+generate:
+  outdir: tunnels
+  tcp_idle_timeout: 45
+  max_server_sessions: 12
+`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg := defaultGenerateConfig()
+	if err := applyGenerateConfigFile(cfg, path); err != nil {
+		t.Fatalf("applyGenerateConfigFile: %v", err)
+	}
+	if cfg.key != "abc#def" {
+		t.Fatalf("generate key = %q", cfg.key)
+	}
+	if cfg.tcpIdleTimeout != 45 || cfg.maxServerSessions != 12 {
+		t.Fatalf("generate limits timeout=%d sessions=%d", cfg.tcpIdleTimeout, cfg.maxServerSessions)
+	}
+}
+
 func TestConfigHelpers(t *testing.T) {
 	if path, args := parseConfigArg([]string{"--config", "cfg.yml", "-u", "x"}); path != "cfg.yml" || !reflect.DeepEqual(args, []string{"-u", "x"}) {
 		t.Fatalf("parseConfigArg long = %q %#v", path, args)
@@ -86,6 +133,9 @@ func TestConfigHelpers(t *testing.T) {
 	}
 	if got := parseConfigScalar(`"quoted"`); got != "quoted" {
 		t.Fatalf("parse quoted scalar = %q", got)
+	}
+	if got := stripConfigComment(`key: "prefix#suffix" # comment`); got != `key: "prefix#suffix" ` {
+		t.Fatalf("quote-aware comment strip = %q", got)
 	}
 	if got := parseConfigScalar("~"); got != "" {
 		t.Fatalf("parse null scalar = %q", got)
@@ -125,5 +175,80 @@ func TestUtilityHelpers(t *testing.T) {
 	}
 	if got := firstBytes([]byte("abcdef"), 3); string(got) != "abc" {
 		t.Fatalf("firstBytes = %q", got)
+	}
+}
+
+func TestMultipleTunnelURLsAreRejected(t *testing.T) {
+	if err := validateTunnelURLs([]string{"https://one.example/tunnel"}); err != nil {
+		t.Fatalf("single tunnel URL was rejected: %v", err)
+	}
+	if err := validateTunnelURLs([]string{"https://one.example/tunnel", "https://two.example/tunnel"}); err == nil {
+		t.Fatal("multiple tunnel URLs were accepted")
+	}
+}
+
+func TestKilobyteConversionRejectsOverflowingConfigValues(t *testing.T) {
+	maxInt := int(^uint(0) >> 1)
+	overflowingKB := maxInt/1024 + 1
+	if got := kilobytesToBytes(overflowingKB); got != maxInt {
+		t.Fatalf("overflowing KB conversion = %d, want saturation to %d", got, maxInt)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "overflow.yml")
+	value := strconv.Itoa(overflowingKB)
+	data := []byte("common:\n  max_read_size: " + value + "\nconnect:\n  read_buff: " + value + "\n  udp_max_size: " + value + "\n")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg := defaultConfig()
+	if err := applyConfigFile(cfg, path, "connect"); err != nil {
+		t.Fatalf("applyConfigFile: %v", err)
+	}
+	if cfg.readBuf != maxInt || cfg.maxReadSize != maxInt || cfg.udpMaxSize != maxInt {
+		t.Fatalf("overflowing config values wrapped: read=%d maxRead=%d udpMax=%d", cfg.readBuf, cfg.maxReadSize, cfg.udpMaxSize)
+	}
+	if err := validateClientSizes(cfg); err == nil {
+		t.Fatal("overflowing config values passed size validation")
+	}
+}
+
+func TestClientSizeValidationRejectsUnsafeValues(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*config)
+	}{
+		{"zero read buffer", func(cfg *config) { cfg.readBuf = 0 }},
+		{"oversized read buffer", func(cfg *config) { cfg.readBuf = maxConfiguredReadBuffer + 1 }},
+		{"oversized max read", func(cfg *config) { cfg.maxReadSize = maxConfiguredReadSize + 1 }},
+		{"read buffer exceeds max read", func(cfg *config) { cfg.readBuf = 8192; cfg.maxReadSize = 4096 }},
+		{"UDP fragment count exceeds reassembly limit", func(cfg *config) { cfg.udpFragSize = minConfiguredUDPFragment - 1 }},
+		{"oversized UDP fragment", func(cfg *config) { cfg.udpFragSize = maxConfiguredUDPFragment + 1 }},
+		{"oversized UDP max", func(cfg *config) { cfg.udpMaxSize = maxConfiguredUDPSize + 1 }},
+		{"UDP fragment exceeds max", func(cfg *config) { cfg.udpFragSize = 2048; cfg.udpMaxSize = 1024 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			tc.mutate(cfg)
+			if err := validateClientSizes(cfg); err == nil {
+				t.Fatal("expected unsafe size configuration to fail")
+			}
+		})
+	}
+
+	if err := validateClientSizes(defaultConfig()); err != nil {
+		t.Fatalf("default size configuration failed: %v", err)
+	}
+}
+
+func TestEffectiveProxyConfiguredUsesEnvironment(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:8080")
+	t.Setenv("NO_PROXY", "")
+	cfg := defaultConfig()
+	cfg.urls = []string{"http://example.test/tunnel"}
+
+	if !effectiveProxyConfigured(cfg) {
+		t.Fatalf("environment proxy should count as an effective proxy")
 	}
 }

@@ -11,11 +11,7 @@ import (
 	"os"
 	"strings"
 	"time"
-
-	mrand "math/rand"
 )
-
-const maxHTTPResponseSize = 4 * 1024 * 1024
 
 func (c *client) askRoger() error {
 	method := http.MethodGet
@@ -30,7 +26,7 @@ func (c *client) askRoger() error {
 	if err != nil {
 		return err
 	}
-	req.Header = cloneHeader(c.headers)
+	c.applyHeaders(req)
 	if requestBody != nil {
 		req.Header.Set("Content-Type", "application/octet-stream")
 	}
@@ -163,7 +159,7 @@ func (c *client) negotiateMode() string {
 		}
 	}
 	proxyIncompatible := make([]string, 0)
-	if c.cfg.proxy != "" {
+	if c.cfg.effectiveProxy {
 		for _, mode := range canonicalModes {
 			if !proxyCompatibleTransportMode(mode) {
 				proxyIncompatible = append(proxyIncompatible, mode)
@@ -175,7 +171,7 @@ func (c *client) negotiateMode() string {
 		if c.cfg.ntlmAuth != "" && (candidate == "h3" || candidate == "h2" || candidate == "full-duplex") {
 			continue
 		}
-		if c.cfg.proxy != "" && !proxyCompatibleTransportMode(candidate) {
+		if c.cfg.effectiveProxy && !proxyCompatibleTransportMode(candidate) {
 			continue
 		}
 		wireMode := protocolTransportMode(candidate)
@@ -190,13 +186,13 @@ func (c *client) negotiateMode() string {
 			} else if c.cfg.httpVersion == "auto" {
 				c.cfg.httpVersion = "1.1"
 			}
-			if c.cfg.proxy != "" {
+			if c.cfg.effectiveProxy {
 				excluded := "none"
 				if len(proxyIncompatible) > 0 {
 					excluded = strings.Join(proxyIncompatible, ", ")
 				}
 				log.Printf(
-					"[MODE] Server supports: %s; modes incompatible with --proxy: %s; selected highest-priority proxy-compatible mode: %s",
+					"[MODE] Server supports: %s; modes incompatible with proxy settings: %s; selected highest-priority proxy-compatible mode: %s",
 					strings.Join(canonicalModes, ", "), excluded, candidate,
 				)
 			}
@@ -256,13 +252,13 @@ func (c *client) probeMode(mode string) bool {
 func (c *client) control(info map[string][]byte, timeout time.Duration) (map[string][]byte, error) {
 	c.addRedirect(info)
 	body := c.wrapRequestBody(c.codec.encodeBody(info))
-	url := c.sampleURL()
+	url := c.tunnelURL()
 	c.logf(3, "[HTTP] control request url=%s info=%s body=%d bytes http_timeout=%s", url, logInfoSummary(info), len(body), timeout)
 	req, err := c.newRequest(http.MethodPost, url, strings.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
-	req.Header = cloneHeader(c.headers)
+	c.applyHeaders(req)
 	client := *c.httpClient
 	client.Timeout = timeout
 	resp, err := client.Do(req)
@@ -288,14 +284,14 @@ func (c *client) request(info map[string][]byte, timeout time.Duration) (map[str
 func (c *client) requestContext(ctx context.Context, info map[string][]byte, timeout time.Duration) (map[string][]byte, error) {
 	c.addRedirect(info)
 	body := c.wrapRequestBody(c.codec.encodeBody(info))
-	url := c.sampleURL()
+	url := c.tunnelURL()
 	c.logf(3, "[HTTP] request url=%s info=%s body=%d bytes http_timeout=%s", url, logInfoSummary(info), len(body), timeout)
 	req, err := c.newRequest(http.MethodPost, url, strings.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req = req.WithContext(ctx)
-	req.Header = cloneHeader(c.headers)
+	c.applyHeaders(req)
 	client := *c.httpClient
 	client.Timeout = timeout
 	resp, err := client.Do(req)
@@ -314,22 +310,11 @@ func (c *client) requestContext(ctx context.Context, info map[string][]byte, tim
 	return rinfo, err
 }
 
-func readLimited(r io.Reader, limit int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil {
-		return nil, err
+func (c *client) tunnelURL() string {
+	if len(c.cfg.urls) == 0 {
+		return ""
 	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("response body exceeds limit: %d bytes", limit)
-	}
-	return data, nil
-}
-
-func (c *client) sampleURL() string {
-	if len(c.cfg.urls) == 1 {
-		return c.cfg.urls[0]
-	}
-	return c.cfg.urls[mrand.Intn(len(c.cfg.urls))]
+	return c.cfg.urls[0]
 }
 
 func (c *client) addRedirect(info map[string][]byte) {
@@ -355,10 +340,18 @@ func (c *client) newRequest(method, url string, body io.Reader) (*http.Request, 
 	if err != nil {
 		return nil, err
 	}
+	return req, nil
+}
+
+func (c *client) applyHeaders(req *http.Request) {
+	req.Header = cloneHeader(c.headers)
+	if host := req.Header.Get("Host"); host != "" {
+		req.Host = host
+		req.Header.Del("Host")
+	}
 	if c.cfg.ntlmAuth != "" {
 		req.SetBasicAuth(c.cfg.ntlmUser, c.cfg.ntlmPassword)
 	}
-	return req, nil
 }
 
 func (c *client) wrapRequestBody(body string) string {

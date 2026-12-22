@@ -16,7 +16,11 @@ type socksUDPDatagram struct {
 	payload []byte
 }
 
-const udpReassemblyTTL = 30 * time.Second
+const (
+	udpReassemblyTTL       = 30 * time.Second
+	maxUDPReassemblySets   = 64
+	maxUDPReassemblyChunks = maxConfiguredUDPFragments
+)
 
 func (s *session) udpWriter() {
 	defer s.close()
@@ -28,7 +32,7 @@ func (s *session) udpWriter() {
 			if s.isClosed() || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			if time.Since(s.lastUDPUse) > time.Duration(s.client.cfg.udpTimeout)*time.Second {
+			if s.udpIdleExpired() {
 				return
 			}
 			continue
@@ -42,7 +46,10 @@ func (s *session) udpWriter() {
 			log.Printf("[UDP] dropping packet from non-client address %s", addr.String())
 			continue
 		}
-		s.lastUDPUse = time.Now()
+		if !s.prepareUDPDestination(&datagram) {
+			continue
+		}
+		s.touchUDPActivity()
 		fragments := fragmentUDP(datagram.payload, s.client.cfg.udpFragSize)
 		for idx, frag := range fragments {
 			info := map[string][]byte{"CMD": []byte("FORWARD"), "MARK": []byte(s.mark), "IP": []byte(datagram.host), "PORT": []byte(strconv.Itoa(datagram.port)), "DATA": frag.data}
@@ -55,6 +62,43 @@ func (s *session) udpWriter() {
 		}
 		s.recordTune(len(datagram.payload), 0, 0)
 	}
+}
+
+func (s *session) udpDestinationBlocked(host string) bool {
+	if isBlacklisted(host, s.client.cfg.blacklist) {
+		log.Printf("[UDP] dropping packet to blacklisted host %s", host)
+		return true
+	}
+	return false
+}
+
+func (s *session) prepareUDPDestination(datagram *socksUDPDatagram) bool {
+	if datagram == nil || s.udpDestinationBlocked(datagram.host) {
+		return false
+	}
+	resolved, err := s.client.resolveTargetHost(datagram.host)
+	if err != nil {
+		log.Printf("[UDP] dropping packet because %v", err)
+		return false
+	}
+	if resolved != datagram.host && s.udpDestinationBlocked(resolved) {
+		return false
+	}
+	datagram.host = resolved
+	return true
+}
+
+func (s *session) touchUDPActivity() {
+	s.udpMu.Lock()
+	s.lastUDPUse = time.Now()
+	s.udpMu.Unlock()
+}
+
+func (s *session) udpIdleExpired() bool {
+	s.udpMu.Lock()
+	lastUse := s.lastUDPUse
+	s.udpMu.Unlock()
+	return time.Since(lastUse) > time.Duration(s.client.cfg.udpTimeout)*time.Second
 }
 
 func parseSocksUDPDatagram(packet []byte) (socksUDPDatagram, error) {
@@ -155,7 +199,7 @@ func (s *session) udpDestination() *net.UDPAddr {
 func (s *session) watchUDPControl() {
 	buf := make([]byte, 1)
 	for {
-		if _, err := s.local.Read(buf); err != nil {
+		if _, err := s.readLocal(buf); err != nil {
 			s.close()
 			return
 		}
@@ -230,15 +274,32 @@ func (s *session) reassembleUDP(data, meta []byte) []byte {
 	idx := binary.BigEndian.Uint16(meta[4:6])
 	count := int(binary.BigEndian.Uint16(meta[6:8]))
 	total := binary.BigEndian.Uint32(meta[8:12])
-	if count < 1 || int(idx) >= count || int(total) > s.client.cfg.udpMaxSize {
+	if count < 1 || count > maxUDPReassemblyChunks || int(idx) >= count || int(total) > s.client.cfg.udpMaxSize || len(data) > int(total) || len(data) > s.client.cfg.udpMaxSize {
+		return nil
+	}
+	if count > 1 && len(data) == 0 {
 		return nil
 	}
 	entry := s.udpReasm[id]
 	if entry == nil {
+		if len(s.udpReasm) >= maxUDPReassemblySets {
+			return nil
+		}
 		entry = &udpReasmEntry{count: count, total: total, created: now, parts: map[uint16][]byte{}}
 		s.udpReasm[id] = entry
 	}
+	if entry.count != count || entry.total != total {
+		delete(s.udpReasm, id)
+		return nil
+	}
+	old := entry.parts[idx]
+	newSize := entry.size - len(old) + len(data)
+	if newSize > int(entry.total) || newSize > s.client.cfg.udpMaxSize {
+		delete(s.udpReasm, id)
+		return nil
+	}
 	entry.parts[idx] = append([]byte(nil), data...)
+	entry.size = newSize
 	if len(entry.parts) != entry.count {
 		return nil
 	}

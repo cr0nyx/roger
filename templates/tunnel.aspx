@@ -53,6 +53,7 @@
     public class UdpReassembly {
         public int Count;
         public int Total;
+        public int Size;
         public DateTime UpdatedAt = DateTime.UtcNow;
         public Dictionary<int, byte[]> Chunks = new Dictionary<int, byte[]>();
         public UdpReassembly(int count, int total) { Count = count; Total = total; }
@@ -67,6 +68,8 @@
         public bool LocalWriteClosed;
         public bool RemoteWriteClosed;
         public bool Closed;
+        public bool Reserved;
+        public DateTime LastActivity = DateTime.UtcNow;
         public int ReadBuf;
         public int MaxReadSize;
         public int UdpFragSize;
@@ -107,6 +110,13 @@
     public const int MAX_RAW_DATA_SIZE = 1024 * 1024;
     public const int MAX_HTTP_BODY_SIZE = 3 * 1024 * 1024;
     public const int MAX_REDIRECT_BODY_SIZE = 4 * 1024 * 1024;
+    public const int MAX_READ_BUFFER_SIZE = 1024 * 1024;
+    public const int MAX_READ_SIZE = 1024 * 1024;
+    public const int MAX_UDP_FRAGMENT_SIZE = 65507;
+    public const int MAX_UDP_REASSEMBLY_SETS = 64;
+    public const int MAX_UDP_REASSEMBLY_FRAGMENTS = 4096;
+    public const int MIN_UDP_FRAGMENT_SIZE = (MAX_UDP_FRAGMENT_SIZE + MAX_UDP_REASSEMBLY_FRAGMENTS - 1) / MAX_UDP_REASSEMBLY_FRAGMENTS;
+    public const int TCP_SEND_TIMEOUT_MS = 5000;
 
     public static byte[] ReadRequestBody(Stream input, int length) {
         if (length <= 0) return new byte[0];
@@ -136,7 +146,20 @@
     public static bool IsWouldBlock(SocketException ex) {
         return ex.SocketErrorCode == SocketError.WouldBlock ||
                ex.SocketErrorCode == SocketError.IOPending ||
-               ex.SocketErrorCode == SocketError.NoBufferSpaceAvailable;
+               ex.SocketErrorCode == SocketError.NoBufferSpaceAvailable ||
+               ex.SocketErrorCode == SocketError.TimedOut;
+    }
+
+    public static IPAddress ResolveAddress(String target) {
+        IPAddress ip;
+        if (IPAddress.TryParse(target, out ip)) return ip;
+        IPAddress[] addresses = Dns.GetHostAddresses(target);
+        if (addresses.Length == 0) throw new SocketException((int)SocketError.HostNotFound);
+        return addresses[0];
+    }
+
+    public static EndPoint AnyEndPoint(Socket socket) {
+        return new IPEndPoint(socket.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
     }
 
     public static byte[] SessionBuffer(ref byte[] buffer, int size) {
@@ -145,7 +168,67 @@
     }
 
     public static TunnelState GetState(HttpApplicationState application, String mark) {
-        return application[mark] as TunnelState;
+        TunnelState state = application[mark] as TunnelState;
+        if (state != null) lock (state.Sync) state.LastActivity = DateTime.UtcNow;
+        return state;
+    }
+
+    public static TunnelState ReserveState(HttpApplicationState application, String mark, int maxSessions) {
+        application.Lock();
+        try {
+            if (application[mark] != null) return null;
+            int count = 0;
+            for (int i = 0; i < application.Count; i++) if (application[i] is TunnelState) count++;
+            if (maxSessions <= 0 || count >= maxSessions) return null;
+            TunnelState state = new TunnelState();
+            state.Reserved = true;
+            application[mark] = state;
+            return state;
+        } finally { application.UnLock(); }
+    }
+
+    public static bool CommitReservedState(HttpApplicationState application, String mark, TunnelState state, Socket socket, Socket listener) {
+        if (state == null) return false;
+        application.Lock();
+        try {
+            lock (state.Sync) {
+                if (!Object.ReferenceEquals(application[mark], state) || state.Closed || !state.Reserved) return false;
+                state.Socket = socket;
+                state.Listener = listener;
+                state.Reserved = false;
+                state.LastActivity = DateTime.UtcNow;
+                return true;
+            }
+        } finally { application.UnLock(); }
+    }
+
+    public static void CleanupExpiredStates(HttpApplicationState application, int idleTimeoutSeconds) {
+        if (idleTimeoutSeconds <= 0) return;
+        List<Object[]> expired = new List<Object[]>();
+        DateTime cutoff = DateTime.UtcNow.AddSeconds(-idleTimeoutSeconds);
+        application.Lock();
+        try {
+            for (int i = 0; i < application.Count; i++) {
+                String key = application.GetKey(i);
+                TunnelState state = application[i] as TunnelState;
+                if (state != null) lock (state.Sync) {
+                    if (state.LastActivity < cutoff) expired.Add(new Object[]{key, state});
+                }
+            }
+        } finally { application.UnLock(); }
+        foreach (Object[] entry in expired) {
+            String key = (String)entry[0];
+            TunnelState state = (TunnelState)entry[1];
+            bool removed = false;
+            application.Lock();
+            try { lock (state.Sync) {
+                if (Object.ReferenceEquals(application[key], state) && state.LastActivity < cutoff) {
+                    application.Remove(key);
+                    removed = true;
+                }
+            }} finally { application.UnLock(); }
+            if (removed) state.Close();
+        }
     }
 
     public static void SetState(HttpApplicationState application, String mark, TunnelState state) {
@@ -172,12 +255,42 @@
         if (state != null) state.Close();
     }
 
+    public static bool RemoveStateIfCurrent(HttpApplicationState application, String mark, TunnelState expected) {
+        if (expected == null) return false;
+        bool removed = false;
+        application.Lock();
+        try {
+            if (Object.ReferenceEquals(application[mark], expected)) {
+                application.Remove(mark);
+                removed = true;
+            }
+        } finally {
+            application.UnLock();
+        }
+        expected.Close();
+        return removed;
+    }
+
     public static int IntSetting(Object[] info, int key, int fallback) {
         try {
             if (info[key] == null) return fallback;
             int value = int.Parse((String)info[key]);
             return value > 0 ? value : fallback;
         } catch (Exception) { return fallback; }
+    }
+
+    public static int BoundedIntSetting(Object[] info, int key, int fallback, int maximum) {
+        int value = IntSetting(info, key, fallback);
+        return value <= maximum ? value : fallback;
+    }
+
+    public static int UdpFragmentSetting(Object[] info, int key, int fallback) {
+        int value = IntSetting(info, key, fallback);
+        return value >= MIN_UDP_FRAGMENT_SIZE && value <= MAX_UDP_FRAGMENT_SIZE ? value : fallback;
+    }
+
+    public static void NormalizeStateSettings(TunnelState state) {
+        if (state.ReadBuf > state.MaxReadSize) state.ReadBuf = state.MaxReadSize;
     }
 
     public static bool BoolSetting(Object[] info, int key, bool fallback) {
@@ -189,24 +302,26 @@
     }
 
     public static void ConfigureState(TunnelState state, Object[] info, int readBufOpt, int maxReadOpt, int udpFragOpt, int halfCloseOpt, int serverCompOpt, int serverLimitOpt, int udpTimeoutOpt, int defaultReadBuf, int defaultMaxReadSize, int defaultUdpFragSize, int defaultUdpIdleTimeout, bool defaultHalfCloseMode) {
-        state.ReadBuf = IntSetting(info, readBufOpt, defaultReadBuf);
-        state.MaxReadSize = IntSetting(info, maxReadOpt, defaultMaxReadSize);
-        state.UdpFragSize = IntSetting(info, udpFragOpt, defaultUdpFragSize);
+        state.ReadBuf = BoundedIntSetting(info, readBufOpt, defaultReadBuf, MAX_READ_BUFFER_SIZE);
+        state.MaxReadSize = BoundedIntSetting(info, maxReadOpt, defaultMaxReadSize, MAX_READ_SIZE);
+        state.UdpFragSize = UdpFragmentSetting(info, udpFragOpt, defaultUdpFragSize);
         state.UdpIdleTimeout = IntSetting(info, udpTimeoutOpt, defaultUdpIdleTimeout);
         state.HalfCloseMode = BoolSetting(info, halfCloseOpt, defaultHalfCloseMode);
         state.ServerCompression = CompressionSetting(info, serverCompOpt, "optimal");
-        state.ServerOptimalLimit = IntSetting(info, serverLimitOpt, 1024);
+        state.ServerOptimalLimit = BoundedIntSetting(info, serverLimitOpt, 1024, MAX_RAW_DATA_SIZE);
+        NormalizeStateSettings(state);
     }
 
     public static void UpdateState(TunnelState state, Object[] info, int readBufOpt, int maxReadOpt, int udpFragOpt, int halfCloseOpt, int serverCompOpt, int serverLimitOpt, int udpTimeoutOpt) {
         lock (state.Sync) {
-            if (info[readBufOpt] != null) state.ReadBuf = IntSetting(info, readBufOpt, state.ReadBuf);
-            if (info[maxReadOpt] != null) state.MaxReadSize = IntSetting(info, maxReadOpt, state.MaxReadSize);
-            if (info[udpFragOpt] != null) state.UdpFragSize = IntSetting(info, udpFragOpt, state.UdpFragSize);
+            if (info[readBufOpt] != null) state.ReadBuf = BoundedIntSetting(info, readBufOpt, state.ReadBuf, MAX_READ_BUFFER_SIZE);
+            if (info[maxReadOpt] != null) state.MaxReadSize = BoundedIntSetting(info, maxReadOpt, state.MaxReadSize, MAX_READ_SIZE);
+            if (info[udpFragOpt] != null) state.UdpFragSize = UdpFragmentSetting(info, udpFragOpt, state.UdpFragSize);
             if (info[udpTimeoutOpt] != null) state.UdpIdleTimeout = IntSetting(info, udpTimeoutOpt, state.UdpIdleTimeout);
             if (info[halfCloseOpt] != null) state.HalfCloseMode = BoolSetting(info, halfCloseOpt, state.HalfCloseMode);
             if (info[serverCompOpt] != null) state.ServerCompression = CompressionSetting(info, serverCompOpt, state.ServerCompression);
-            if (info[serverLimitOpt] != null) state.ServerOptimalLimit = IntSetting(info, serverLimitOpt, state.ServerOptimalLimit);
+            if (info[serverLimitOpt] != null) state.ServerOptimalLimit = BoundedIntSetting(info, serverLimitOpt, state.ServerOptimalLimit, MAX_RAW_DATA_SIZE);
+            NormalizeStateSettings(state);
         }
     }
 
@@ -233,7 +348,7 @@
     }
     public static List<Object[]> UdpFragmentPayload(byte[] data, int udpFragSize) {
         List<Object[]> fragments = new List<Object[]>();
-        if (udpFragSize <= 0) return fragments;
+        if (udpFragSize < MIN_UDP_FRAGMENT_SIZE) udpFragSize = MIN_UDP_FRAGMENT_SIZE;
         if (data.Length <= udpFragSize) {
             fragments.Add(new Object[]{null, data});
             return fragments;
@@ -273,17 +388,26 @@
         int index = BitConverter.ToUInt16(indexBytes, 0);
         int count = BitConverter.ToUInt16(countBytes, 0);
         int total = BitConverter.ToInt32(totalBytes, 0);
-        if (count < 1 || index >= count || total > UDPMAXSIZE) return null;
+        if (count < 1 || count > MAX_UDP_REASSEMBLY_FRAGMENTS || index >= count || total < 0 || total > UDPMAXSIZE || data.Length > total || data.Length > UDPMAXSIZE) return null;
+        if (count > 1 && data.Length == 0) return null;
         List<int> expired = new List<int>();
         foreach (KeyValuePair<int, UdpReassembly> item in buffers) {
             if ((DateTime.UtcNow - item.Value.UpdatedAt).TotalSeconds > 30) expired.Add(item.Key);
         }
         foreach (int expiredId in expired) buffers.Remove(expiredId);
-        if (!buffers.ContainsKey(id)) buffers[id] = new UdpReassembly(count, total);
+        if (!buffers.ContainsKey(id)) {
+            if (buffers.Count >= MAX_UDP_REASSEMBLY_SETS) return null;
+            buffers[id] = new UdpReassembly(count, total);
+        }
         if (buffers[id].Count != count || buffers[id].Total != total) { buffers.Remove(id); return null; }
-        buffers[id].UpdatedAt = DateTime.UtcNow;
-        buffers[id].Chunks[index] = data;
-        if (buffers[id].Chunks.Count != count) return null;
+        UdpReassembly entry = buffers[id];
+        entry.UpdatedAt = DateTime.UtcNow;
+        byte[] old;
+        if (entry.Chunks.TryGetValue(index, out old)) entry.Size -= old.Length;
+        entry.Size += data.Length;
+        if (entry.Size > total || entry.Size > UDPMAXSIZE) { buffers.Remove(id); return null; }
+        entry.Chunks[index] = data;
+        if (entry.Chunks.Count != count) return null;
         MemoryStream assembled = new MemoryStream();
         for (int i = 0; i < count; i++) {
             if (!buffers[id].Chunks.ContainsKey(i)) return null;
@@ -403,7 +527,7 @@
                     byte[] readBuff = new byte[65497];
                     if (udpOut.Count == 0)
                     {
-                        EndPoint remoteEP = new IPEndPoint(IPAddress.Any, 0);
+                        EndPoint remoteEP = AnyEndPoint(s);
                         try
                         {
                             int c = s.ReceiveFrom(readBuff, ref remoteEP);
@@ -719,12 +843,16 @@
 
     public static void SendAll(Socket socket, byte[] data) {
         int offset = 0;
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(TCP_SEND_TIMEOUT_MS);
         while (offset < data.Length) {
-            int sent = BeginSendWait(socket, data, offset, data.Length - offset);
+            int remainingMs = (int)Math.Ceiling((deadline - DateTime.UtcNow).TotalMilliseconds);
+            if (remainingMs <= 0) throw new SocketException((int)SocketError.TimedOut);
+            int sent = BeginSendWait(socket, data, offset, data.Length - offset, remainingMs);
             if (sent <= 0) {
                 throw new SocketException();
             }
             offset += sent;
+            deadline = DateTime.UtcNow.AddMilliseconds(TCP_SEND_TIMEOUT_MS);
         }
     }
 
@@ -751,15 +879,30 @@
         }
     }
 
-    public static int BeginSendWait(Socket socket, byte[] buffer, int offset, int size) {
-        IAsyncResult result = socket.BeginSend(buffer, offset, size, SocketFlags.None, null, null);
+    public static int BeginSendWait(Socket socket, byte[] buffer, int offset, int size, int timeoutMs) {
+        int previousTimeout = socket.SendTimeout;
+        bool previousBlocking = socket.Blocking;
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(Math.Max(1, timeoutMs));
         try {
-            if (!result.AsyncWaitHandle.WaitOne(300000, true)) {
-                throw new SocketException((int)SocketError.TimedOut);
+            socket.Blocking = false;
+            while (true) {
+                int remainingMs = (int)Math.Ceiling((deadline - DateTime.UtcNow).TotalMilliseconds);
+                if (remainingMs <= 0) throw new SocketException((int)SocketError.TimedOut);
+                socket.SendTimeout = remainingMs;
+                int pollMicros = remainingMs > Int32.MaxValue / 1000 ? Int32.MaxValue : remainingMs * 1000;
+                if (!socket.Poll(pollMicros, SelectMode.SelectWrite)) {
+                    throw new SocketException((int)SocketError.TimedOut);
+                }
+                try {
+                    return socket.Send(buffer, offset, Math.Min(size, 64 * 1024), SocketFlags.None);
+                } catch (SocketException ex) {
+                    if (ex.SocketErrorCode == SocketError.WouldBlock || ex.SocketErrorCode == SocketError.IOPending || ex.SocketErrorCode == SocketError.NoBufferSpaceAvailable) continue;
+                    throw;
+                }
             }
-            return socket.EndSend(result);
         } finally {
-            result.AsyncWaitHandle.Close();
+            try { socket.Blocking = previousBlocking; } catch (Exception) {}
+            try { socket.SendTimeout = previousTimeout; } catch (Exception) {}
         }
     }
 
@@ -777,6 +920,7 @@
                     }
                     state.Socket = clientSocket;
                     state.Listener = null;
+                    state.LastActivity = DateTime.UtcNow;
                 }
             } catch (ObjectDisposedException) {
             } catch (SocketException) {
@@ -882,6 +1026,7 @@
 }
 
 Response.StatusCode = HTTPCODE;
+CleanupExpiredStates(Application, TCP_IDLE_TIMEOUT);
 String cmd = (String) info[CMD];
 if (cmd != null) {
     String mark = (String) info[MARK];
@@ -900,94 +1045,87 @@ if (cmd != null) {
             rinfo[ERROR] = "Session is closed";
         }
     } else if (cmd == "CONNECT") {
-        try {
+        TunnelState state = ReserveState(Application, mark, MAX_SERVER_SESSIONS);
+        if (state == null) {
+            rinfo[STATUS] = "FAIL";
+            rinfo[ERROR] = "Session mark already in use or server session limit reached";
+        } else {
+            Socket sender = null;
+            try {
             String target = (String) info[IP];
             int port = int.Parse((String) info[PORT]);
-            IPAddress ip;
-            try {
-                ip = IPAddress.Parse(target);
+            IPAddress ip = ResolveAddress(target);
+            sender = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            ConnectWait(sender, new IPEndPoint(ip, port), 2000);
+            sender.Blocking = false;
+            ConfigureState(state, info, READBUFOPT, MAXREADOPT, UDPFRAGOPT, HALFCLOSEOPT, SERVERCOMPOPT, SERVERLIMITOPT, UDPTIMEOUTOPT, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
+            if (!CommitReservedState(Application, mark, state, sender, null)) throw new InvalidOperationException("Session setup cancelled");
+            sender = null;
+            rinfo[STATUS] = "OK";
             } catch (Exception ex) {
-                IPHostEntry host = Dns.GetHostEntry(target);
-                ip = host.AddressList[0];
-            }
-            System.Net.IPEndPoint remoteEP = new IPEndPoint(ip, port);
-            Socket sender = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-
-            try {
-                ConnectWait(sender, remoteEP, 2000);
-                sender.Blocking = false;
-                TunnelState state = new TunnelState();
-                ConfigureState(state, info, READBUFOPT, MAXREADOPT, UDPFRAGOPT, HALFCLOSEOPT, SERVERCOMPOPT, SERVERLIMITOPT, UDPTIMEOUTOPT, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
-                state.Socket = sender;
-                SetState(Application, mark, state);
-                rinfo[STATUS] = "OK";
-            } catch (SocketException ex) {
-                sender.Close();
+                if (sender != null) try { sender.Close(); } catch (Exception) {}
+                RemoveStateIfCurrent(Application, mark, state);
                 rinfo[STATUS] = "FAIL";
-                if (ex.SocketErrorCode == SocketError.TimedOut) {
-                    rinfo[ERROR] = "Port filtered";
-                } else {
-                    rinfo[ERROR] = "Port close";
-                }
+                rinfo[ERROR] = ex.Message;
             }
-        } catch (Exception ex) {
-            rinfo[STATUS] = "FAIL";
-            rinfo[ERROR] = ex.Message;
         }
     } else if (cmd == "BIND") {
-        try {
+        TunnelState state = ReserveState(Application, mark, MAX_SERVER_SESSIONS);
+        if (state == null) {
+            rinfo[STATUS] = "FAIL";
+            rinfo[ERROR] = "Session mark already in use or server session limit reached";
+        } else {
+            Socket pendingListener = null;
+            try {
             String target = (String) info[IP];
             int port = int.Parse((String) info[PORT]);
-            IPAddress ip = IPAddress.Parse(target);
-
-            System.Net.IPEndPoint localEP = new IPEndPoint(ip, port);
-            Socket listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-
-            listener.Bind(localEP);
-            listener.Listen(1);
-            TunnelState state = new TunnelState();
+            IPAddress ip = ResolveAddress(target);
+            pendingListener = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            pendingListener.Bind(new IPEndPoint(ip, port));
+            pendingListener.Listen(1);
             ConfigureState(state, info, READBUFOPT, MAXREADOPT, UDPFRAGOPT, HALFCLOSEOPT, SERVERCOMPOPT, SERVERLIMITOPT, UDPTIMEOUTOPT, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
-            state.Listener = listener;
-            SetState(Application, mark, state);
+            if (!CommitReservedState(Application, mark, state, null, pendingListener)) throw new InvalidOperationException("Session setup cancelled");
+            Socket listener = pendingListener;
+            pendingListener = null;
             BeginAcceptPeer(state, listener);
             rinfo[STATUS] = "OK";
             rinfo[IP] = ((IPEndPoint)listener.LocalEndPoint).Address.ToString();
             rinfo[PORT] = ((IPEndPoint)listener.LocalEndPoint).Port.ToString();
-        } catch (Exception ex) {
-            rinfo[STATUS] = "FAIL";
-            rinfo[ERROR] = ex.Message;
-        }
-    } else if (cmd == "UDP") {
-        try {
-            String target = (String) info[IP];
-            int port = int.Parse((String) info[PORT]);
-            IPAddress ip;
-            try {
-                ip = IPAddress.Parse(target);
             } catch (Exception ex) {
-                IPHostEntry host = Dns.GetHostEntry(target);
-                ip = host.AddressList[0];
-            }
-            System.Net.IPEndPoint localEP = new IPEndPoint(ip, port);
-            Socket relay = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-
-            try {
-                relay.Bind(localEP);
-                relay.Blocking = false;
-                TunnelState state = new TunnelState();
-                ConfigureState(state, info, READBUFOPT, MAXREADOPT, UDPFRAGOPT, HALFCLOSEOPT, SERVERCOMPOPT, SERVERLIMITOPT, UDPTIMEOUTOPT, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
-                state.Socket = relay;
-                SetState(Application, mark, state);
-                rinfo[STATUS] = "OK";
-                rinfo[IP] = ((IPEndPoint)relay.LocalEndPoint).Address.ToString();
-                rinfo[PORT] = ((IPEndPoint)relay.LocalEndPoint).Port.ToString();
-            } catch (Exception ex) {
+                if (pendingListener != null) try { pendingListener.Close(); } catch (Exception) {}
+                RemoveStateIfCurrent(Application, mark, state);
                 rinfo[STATUS] = "FAIL";
                 rinfo[ERROR] = ex.Message;
             }
-        } catch (Exception ex) {
+        }
+    } else if (cmd == "UDP") {
+        TunnelState state = ReserveState(Application, mark, MAX_SERVER_SESSIONS);
+        if (state == null) {
             rinfo[STATUS] = "FAIL";
-            rinfo[ERROR] = ex.Message;
+            rinfo[ERROR] = "Session mark already in use or server session limit reached";
+        } else {
+            Socket relay = null;
+            try {
+            String target = (String) info[IP];
+            int port = int.Parse((String) info[PORT]);
+            IPAddress ip = ResolveAddress(target);
+            relay = new Socket(ip.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            relay.Bind(new IPEndPoint(ip, port));
+            // Give classic READ requests a short long-poll window so they do not
+            // repeatedly miss fast UDP replies and force a client-side backoff.
+            relay.Blocking = true;
+            relay.ReceiveTimeout = 250;
+            ConfigureState(state, info, READBUFOPT, MAXREADOPT, UDPFRAGOPT, HALFCLOSEOPT, SERVERCOMPOPT, SERVERLIMITOPT, UDPTIMEOUTOPT, READBUF, MAXREADSIZE, UDPFRAGSIZE, UDP_IDLE_TIMEOUT, HALF_CLOSE_MODE);
+            if (!CommitReservedState(Application, mark, state, relay, null)) throw new InvalidOperationException("Session setup cancelled");
+            rinfo[STATUS] = "OK";
+            rinfo[IP] = ((IPEndPoint)relay.LocalEndPoint).Address.ToString();
+            rinfo[PORT] = ((IPEndPoint)relay.LocalEndPoint).Port.ToString();
+            } catch (Exception ex) {
+                if (relay != null) try { relay.Close(); } catch (Exception) {}
+                RemoveStateIfCurrent(Application, mark, state);
+                rinfo[STATUS] = "FAIL";
+                rinfo[ERROR] = ex.Message;
+            }
         }
     } else if (cmd == "CHECK") {
         rinfo[STATUS] = "OK";
@@ -1008,7 +1146,6 @@ if (cmd != null) {
         try {
             TunnelState state = GetState(Application, mark);
             if (state == null || state.Socket == null) throw new InvalidOperationException("Session is closed");
-            if (!state.HalfCloseMode) throw new InvalidOperationException("Half-close mode is disabled");
             if (state.Socket.ProtocolType == ProtocolType.Tcp) {
                 lock (state.WriteSync) {
                     if (!state.LocalWriteClosed) state.Socket.Shutdown(SocketShutdown.Send);
@@ -1067,6 +1204,7 @@ if (cmd != null) {
                 }
                 rinfo[STATUS] = "OK";
             } catch (Exception ex) {
+                RemoveStateIfCurrent(Application, mark, state);
                 rinfo[STATUS] = "FAIL";
                 rinfo[ERROR] = ex.Message;
             }
@@ -1075,7 +1213,7 @@ if (cmd != null) {
             try {
                 String target = (String) info[IP];
                 int port = int.Parse((String) info[PORT]);
-                IPAddress ip = IPAddress.Parse(target);
+                IPAddress ip = ResolveAddress(target);
                 System.Net.IPEndPoint remoteEP = new IPEndPoint(ip, port);
 
                 lock (state.WriteSync) {
@@ -1138,10 +1276,17 @@ if (cmd != null) {
                         rinfo[DATA] = newBuff;
                         rinfo[STATUS] = "OK";
                     }
-                } catch (SocketException ex) {
-                    if (IsWouldBlock(ex)) rinfo[STATUS] = "OK";
-                    else throw;
-                }
+	                } catch (SocketException ex) {
+	                    if (IsWouldBlock(ex)) {
+	                        if (readLen > 0) {
+	                            byte[] newBuff = new byte[readLen];
+	                            System.Buffer.BlockCopy(readData, 0, newBuff, 0, readLen);
+	                            rinfo[DATA] = newBuff;
+	                        }
+	                        rinfo[STATUS] = "OK";
+	                    }
+	                    else throw;
+	                }
             } catch (Exception ex) {
                 rinfo[STATUS] = "FAIL";
                 rinfo[ERROR] = ex.Message;
@@ -1149,7 +1294,7 @@ if (cmd != null) {
         } else if (s.ProtocolType == ProtocolType.Udp) {
             try {
                 if ((DateTime.UtcNow - state.LastUdpActivity).TotalSeconds > state.UdpIdleTimeout) {
-                    RemoveState(Application, mark);
+                    RemoveStateIfCurrent(Application, mark, state);
                     rinfo[STATUS] = "FAIL";
                     rinfo[ERROR] = "Session is closed";
                 } else {
@@ -1158,7 +1303,7 @@ if (cmd != null) {
                 try {
                     Queue<Object[]> udpOut = state.UdpOut;
                     if (udpOut.Count == 0) {
-                        EndPoint remoteEP = new IPEndPoint(IPAddress.Any, 0);
+                        EndPoint remoteEP = AnyEndPoint(s);
                         int c = s.ReceiveFrom(readBuff, ref remoteEP);
                         if (c > 0) {
                             state.LastUdpActivity = DateTime.UtcNow;
